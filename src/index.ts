@@ -17,9 +17,15 @@ function makeContext(config: Config, command: string | undefined) {
   return { runLog, sonar };
 }
 
+/** Locale-independent code-unit ordering, so output is deterministic. */
+export function compareRules(a: string, b: string): number {
+  if (a < b) return -1;
+  return a > b ? 1 : 0;
+}
+
 export function formatSummary(summary: Summary): string {
   const lines = ['rule                SAFE  RISKY  NEVER'];
-  for (const rule of Object.keys(summary.byRule).sort()) {
+  for (const rule of Object.keys(summary.byRule).sort(compareRules)) {
     const r = summary.byRule[rule];
     if (r) lines.push(`${rule.padEnd(18)} ${String(r.SAFE).padStart(5)} ${String(r.RISKY).padStart(6)} ${String(r.NEVER).padStart(6)}`);
   }

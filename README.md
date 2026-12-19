@@ -18,7 +18,7 @@ npm run typecheck
 ```
 
 Each file with SAFE issues is one work unit (one branch and one PR later); its issues are
-fixed in line order, each as its own verified commit.
+fixed bottom-up (descending line order), each as its own verified commit.
 
 ## Architecture
 
@@ -41,7 +41,7 @@ All GitHub targeting goes through `assertForkOnly`, which throws for any repo bu
 - Tirion: main build tool
 - Omega: agent runtime
 - SonarQube Cloud: issue source and quality gate
-- Claude Code: used only for the feasibility spike
+- Claude Code: used for the feasibility spike and pre-publish review
 
 ## License
 
