@@ -21,6 +21,8 @@ export interface GitOps {
   ensureWorktree(spec: WorktreeSpec): Promise<void>;
   head(wt: string): Promise<string>;
   headMessage(wt: string): Promise<string>;
+  /** True when `sha` is in the history of the worktree's HEAD. */
+  isAncestor(wt: string, sha: string): Promise<boolean>;
   /** `git reset --hard <ref>` then `git clean -fd`. */
   resetTo(wt: string, ref: string): Promise<void>;
   /** Discard every uncommitted change, including new files. */
@@ -120,6 +122,10 @@ export function createGit(
     head,
     async headMessage(wt) {
       return git(wt, ['log', '-1', '--format=%B']);
+    },
+    async isAncestor(wt, sha) {
+      const r = await exec('git', ['merge-base', '--is-ancestor', sha, 'HEAD'], { cwd: wt, timeoutMs: 30_000, env });
+      return r.exitCode === 0;
     },
     resetTo,
     revert: (wt) => resetTo(wt, 'HEAD'),

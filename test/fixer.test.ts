@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { commitMessage, runFixer } from '../src/agents/fixer.js';
 import type { FixerDeps, FixerOptions } from '../src/agents/fixer.js';
 import type { ChangedLine } from '../src/agents/diffguard.js';
-import { loadQueue, saveQueue } from '../src/agents/scout.js';
+import { loadQueue, saveQueue, updateEntry } from '../src/agents/scout.js';
 import type { QueueEntry } from '../src/agents/scout.js';
 import { loadConfig } from '../src/config.js';
 import { loadFixerState, nightKey } from '../src/lib/fixerstate.js';
@@ -38,6 +38,10 @@ class FakeGit implements GitOps {
   }
   async head() {
     return this.headSha;
+  }
+  orphans = new Set<string>();
+  async isAncestor(_wt: string, sha: string) {
+    return !this.orphans.has(sha);
   }
   async headMessage() {
     return this.message;
@@ -383,6 +387,27 @@ describe('fixer: resume and idempotency', () => {
     expect(h.git.calls).toContain('reset:c0');
     expect(s.done).toBe(1);
     expect(h.queue().find((e) => e.key === 'b')?.status).toBe('done');
+  });
+
+  it('state_mismatch: an orphaned lastCommit restarts the unit from origin/main', async () => {
+    const h = harness({
+      entries: [entry('a', FILE, 412, 'done'), entry('b', FILE, 386)],
+      edits: [edit(FILE, 412), edit(FILE, 386)],
+      prepare: (git) => {
+        git.orphans.add('orphan1');
+      },
+    });
+    updateEntry(h.deps.config.stateDir, 'a', { status: 'done', commit: 'orphan1' });
+    writeFileSync(
+      join(h.dir, 'state', 'fixer.json'),
+      JSON.stringify({ night: nightKey(new Date('2026-03-04T20:00:00Z')), costUsd: 0, startedUnits: [FILE], units: { [FILE]: { branch: 'b', lastCommit: 'orphan1' } } }),
+    );
+    const s = await h.run();
+    expect(h.git.calls).not.toContain('reset:orphan1');
+    expect(h.git.calls).toContain('reset:origin/main');
+    expect(h.logText()).toContain('"event":"state_mismatch"');
+    expect(s.done).toBe(2);
+    expect(h.queue().find((e) => e.key === 'a')?.commit).not.toBe('orphan1');
   });
 
   it('adopts a commit made just before a crash instead of redoing it', async () => {

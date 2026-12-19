@@ -109,6 +109,7 @@ async function prepareUnit(run: RunCtx, unit: WorkUnit): Promise<string> {
   const { wt, branch } = unitPaths(config, unit.file);
   await git.ensureWorktree({ path: wt, branch });
   const unitState = (run.state.units[unit.file] ??= { branch });
+  await checkStateMismatch(run, unit, wt);
   const head = await git.head(wt);
   if (head !== unitState.lastCommit) await adoptUnrecordedCommit(run, unit, wt, head);
   const target = unitState.lastCommit ?? git.baseRef;
@@ -116,6 +117,28 @@ async function prepareUnit(run: RunCtx, unit: WorkUnit): Promise<string> {
   save(run);
   emit(run, 'worktree_ready', { file: unit.file, branch, resetTo: target });
   return wt;
+}
+
+/**
+ * If the recorded lastCommit is not in the branch history (e.g. after a manual reset), restart the unit
+ * from the base ref and put its orphaned done entries back to pending.
+ */
+async function checkStateMismatch(run: RunCtx, unit: WorkUnit, wt: string): Promise<void> {
+  const { git, config } = run.deps;
+  const unitState = run.state.units[unit.file];
+  const recorded = unitState?.lastCommit;
+  if (unitState === undefined || recorded === undefined) return;
+  if (await git.isAncestor(wt, recorded)) return;
+  const orphaned: string[] = [];
+  for (const e of loadQueue(config.stateDir)) {
+    if (e.file !== unit.file || e.status !== 'done' || e.commit === undefined) continue;
+    if (await git.isAncestor(wt, e.commit)) continue;
+    updateEntry(config.stateDir, e.key, { status: 'pending' });
+    orphaned.push(e.key);
+  }
+  delete unitState.lastCommit;
+  save(run);
+  emit(run, 'state_mismatch', { file: unit.file, recordedCommit: recorded, restartFrom: git.baseRef, requeued: orphaned });
 }
 
 async function adoptUnrecordedCommit(run: RunCtx, unit: WorkUnit, wt: string, head: string): Promise<void> {
@@ -234,7 +257,9 @@ async function processUnit(run: RunCtx, unit: WorkUnit): Promise<StopReason | un
   }
   const wt = await prepareUnit(run, unit);
   emit(run, 'unit_start', { file: unit.file, issues: unit.entries.length });
-  for (const entry of unit.entries) {
+  // prepareUnit may have requeued orphaned entries (state_mismatch); re-read the unit from the queue.
+  const entries = groupByFile(loadQueue(config.stateDir)).find((u) => u.file === unit.file)?.entries ?? unit.entries;
+  for (const entry of entries) {
     if (!isPending(config.stateDir, entry.key)) {
       run.summary.skipped++;
       continue;
