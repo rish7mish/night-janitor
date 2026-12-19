@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createGit, parseRepoSlug, unitSlug } from '../src/lib/git.js';
 import { nodeExec, toolEnv } from '../src/lib/proc.js';
+import type { Exec } from '../src/lib/proc.js';
+import { loadConfig } from '../src/config.js';
 
 const env = {
   ...toolEnv(process.env),
@@ -28,6 +30,25 @@ describe('git helpers', () => {
   });
   it('unitSlug is filesystem-safe', () => {
     expect(unitSlug('src/main/java/org/joda/time/Partial.java')).toBe('org__joda__time__Partial');
+  });
+});
+
+describe('commit identity', () => {
+  it('passes -c user.name/user.email on the commit command', async () => {
+    const calls: string[][] = [];
+    const exec: Exec = async (_c, args) => {
+      calls.push([...args]);
+      return { exitCode: 0, stdout: 'sha\n', stderr: '', timedOut: false };
+    };
+    const g = createGit(exec, 'repo', {}, 'origin/main', { name: 'Bot', email: 'bot@x' });
+    await g.commit('wt', 'A.java', 'msg');
+    const commit = calls.find((a) => a.includes('commit'));
+    expect(commit).toEqual(['-c', 'user.name=Bot', '-c', 'user.email=bot@x', 'commit', '-m', 'msg']);
+  });
+  it('config defaults and overrides', () => {
+    expect(loadConfig({}).gitName).toBe('Night Janitor');
+    expect(loadConfig({}).gitEmail).toBe('159567093+rish7mish@users.noreply.github.com');
+    expect(loadConfig({ JANITOR_GIT_NAME: 'X', JANITOR_GIT_EMAIL: 'x@y' })).toMatchObject({ gitName: 'X', gitEmail: 'x@y' });
   });
 });
 

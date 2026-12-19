@@ -45,7 +45,18 @@ export function unitSlug(file: string): string {
     .replace(/[\\/]/g, '__');
 }
 
-export function createGit(exec: Exec, repoPath: string, env: Record<string, string>, baseRef = 'origin/main'): GitOps {
+export interface GitIdentity {
+  readonly name: string;
+  readonly email: string;
+}
+
+export function createGit(
+  exec: Exec,
+  repoPath: string,
+  env: Record<string, string>,
+  baseRef = 'origin/main',
+  identity: GitIdentity = { name: 'Night Janitor', email: '159567093+rish7mish@users.noreply.github.com' },
+): GitOps {
   const git = async (cwd: string, args: string[]): Promise<string> => {
     const r = await exec('git', args, { cwd, timeoutMs: 120_000, env });
     if (r.exitCode !== 0) throw new Error(`git ${args[0] ?? ''} failed: ${r.stderr.trim().slice(0, 300)}`);
@@ -94,7 +105,7 @@ export function createGit(exec: Exec, repoPath: string, env: Record<string, stri
     },
     async commit(wt, file, message) {
       await git(wt, ['add', '--', file]);
-      await git(wt, ['commit', '-m', message]);
+      await git(wt, ['-c', `user.name=${identity.name}`, '-c', `user.email=${identity.email}`, 'commit', '-m', message]);
       return head(wt);
     },
   };

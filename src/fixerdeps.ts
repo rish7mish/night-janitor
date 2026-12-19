@@ -13,7 +13,7 @@ export function createFixerDeps(config: Config, runLog: RunLog): FixerDeps {
   return {
     config,
     runLog,
-    git: createGit(nodeExec, repo, env),
+    git: createGit(nodeExec, repo, env, 'origin/main', { name: config.gitName, email: config.gitEmail }),
     tirion: createTirionRunner(config),
     verify: (worktree) =>
       nodeExec('mvn', ['-q', '-B', 'test'], { cwd: worktree, timeoutMs: config.mvnTimeoutMs, env, shell: true }),

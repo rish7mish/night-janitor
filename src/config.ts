@@ -23,6 +23,8 @@ export interface Config {
   readonly stateDir: string;
   readonly runsDir: string;
   readonly worktreesDir: string;
+  readonly gitName: string;
+  readonly gitEmail: string;
   readonly tirionBin: string;
   readonly tirionModel: string;
   readonly tirionTimeoutMs: number;
@@ -78,6 +80,8 @@ export function loadConfig(env: Env = process.env): Config {
     stateDir: env['STATE_DIR'] ?? 'state',
     runsDir: env['RUNS_DIR'] ?? 'runs',
     worktreesDir: env['WORKTREES_DIR'] ?? 'worktrees',
+    gitName: env['JANITOR_GIT_NAME'] ?? 'Night Janitor',
+    gitEmail: env['JANITOR_GIT_EMAIL'] ?? '159567093+rish7mish@users.noreply.github.com',
     tirionBin: env['FIXER_TIRION_BIN'] ?? 'tirion',
     tirionModel: env['FIXER_TIRION_MODEL'] ?? 'sonnet',
     tirionTimeoutMs: positiveNumber(env['FIXER_TIRION_TIMEOUT_MS'], 180_000, 'FIXER_TIRION_TIMEOUT_MS'),
