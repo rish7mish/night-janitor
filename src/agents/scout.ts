@@ -37,6 +37,8 @@ export interface QueueEntry {
   readonly reason?: string;
   /** SHA of the Fixer's commit when status is done. */
   readonly commit?: string;
+  /** USD the Fixer spent on this issue (all attempts). */
+  readonly costUsd?: number;
 }
 
 /** One file = one work unit (one branch + one PR later); issues bottom-up (line descending). */
@@ -184,7 +186,7 @@ export function saveQueue(stateDir: string, entries: readonly QueueEntry[]): voi
 export function updateEntry(
   stateDir: string,
   key: string,
-  patch: Pick<QueueEntry, 'status'> & Partial<Pick<QueueEntry, 'reason' | 'commit'>>,
+  patch: Pick<QueueEntry, 'status'> & Partial<Pick<QueueEntry, 'reason' | 'commit' | 'costUsd'>>,
 ): void {
   const next = loadQueue(stateDir).map((e) => (e.key === key ? { ...e, ...patch } : e));
   saveQueue(stateDir, next);

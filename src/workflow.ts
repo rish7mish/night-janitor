@@ -1,12 +1,19 @@
 /**
  * Omega workflow wiring (pattern from cookbook 39, crash-safe checkpoints).
- * Omega re-runs the interrupted step on resume, so every step here is idempotent:
- * the Scout merges into state/queue.json by issue key; the Fixer resets its worktree before each unit;
- * stubs only log.
+ *
+ * Two workflows:
+ *  - scout: one tool step that fetches and classifies issues, merges the queue and writes state/plan.json.
+ *  - units: a generated linear graph with one fix step and one verify step per file unit, then a
+ *    reporter stub. Omega checkpoints after each superstep, so a kill resumes at the interrupted unit.
+ *    The graph is always built from the frozen plan.json, never from the live queue, because Omega
+ *    refuses to resume under a different graph.
+ *
+ * Omega re-runs the interrupted step on resume, so every step is idempotent: the Scout merges by issue
+ * key, the Fixer resets its worktree to the last recorded commit, the Verifier reuses pushes and PRs.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { AgentWorkflowCheckpoint, AgentWorkflowRunOutput, AgentWorkflowStreamEvent } from '@future-agi/omega-core';
+import type { AgentWorkflowCheckpoint, AgentWorkflowStreamEvent } from '@future-agi/omega-core';
 import {
   AgentWorkflowRunner,
   OmegaRuntime,
@@ -18,122 +25,180 @@ import {
   tool,
   toolStep,
 } from '@future-agi/omega-core';
-import { runFixer } from './agents/fixer.js';
-import type { FixerDeps } from './agents/fixer.js';
-import { runScout } from './agents/scout.js';
 import type { Config } from './config.js';
+import { loadFixerState, nightKey } from './lib/fixerstate.js';
 import type { RunLog } from './lib/runlog.js';
-import type { SonarClient } from './lib/sonar.js';
+import { loadPlan, remainingPlan, savePlan } from './plan.js';
+import type { Plan } from './plan.js';
 
-export interface WorkflowDeps {
+export type StepOutput = Record<string, string | number | boolean | null>;
+
+export interface UnitsDeps {
   readonly config: Config;
   readonly runLog: RunLog;
-  readonly sonar: SonarClient;
-  readonly fixer: FixerDeps;
+  fixUnit(file: string): Promise<StepOutput>;
+  verifyUnit(file: string): Promise<StepOutput>;
 }
 
-function stubTool(name: string, agent: string, runLog: RunLog) {
+export interface NightDeps extends UnitsDeps {
+  /** Runs the Scout, merges the queue and writes state/plan.json. */
+  scoutAndPlan(): Promise<StepOutput>;
+}
+
+interface RunStatus {
+  readonly status: string;
+}
+
+type Runner = Pick<AgentWorkflowRunner, 'run' | 'resume'>;
+type Step = ReturnType<typeof inputStep>;
+
+const LOGGED_EVENTS: Readonly<Record<string, string>> = {
+  'workflow.step.started': 'omega_step_started',
+  'workflow.step.finished': 'omega_step_finished',
+  'workflow.step.failed': 'omega_step_failed',
+  'workflow.step.retrying': 'omega_step_retrying',
+  'workflow.failed': 'omega_workflow_failed',
+};
+
+function fileArg(input: unknown): string {
+  const file = typeof input === 'object' && input !== null ? (input as Record<string, unknown>)['file'] : undefined;
+  if (typeof file !== 'string') throw new Error('step is missing its file argument');
+  return file;
+}
+
+function unitTool(name: string, description: string, run: (file: string) => Promise<StepOutput>) {
+  return tool({ name, description, inputSchema: { file: 'string' }, execute: async (input) => run(fileArg(input)) });
+}
+
+function reporterStub(runLog: RunLog) {
   return tool({
-    name,
-    description: `${agent} (stub: not implemented yet)`,
+    name: 'reporter',
+    description: 'Reporter (stub: not implemented yet)',
     inputSchema: { agent: 'string' },
     execute: async () => {
-      runLog.log({ step: name, agent, event: 'not_implemented', detail: 'stub node, passes through' });
-      return { agent, implemented: false };
+      runLog.log({ step: 'reporter', agent: 'reporter', event: 'not_implemented', detail: 'stub node, passes through' });
+      return { agent: 'reporter', implemented: false };
     },
   });
 }
 
-function scoutTool(deps: WorkflowDeps) {
-  return tool({
-    name: 'scout',
-    description: 'Fetch Sonar issues, classify, and persist the queue',
-    inputSchema: { project: 'string' },
-    execute: async () => {
-      const result = await runScout(deps.config, {
-        runLog: deps.runLog,
-        fetchIssues: () => deps.sonar.fetchAllOpenIssues(deps.config.sonarProject),
-      });
-      return { queued: result.queue.length, workUnits: result.units.length };
-    },
-  });
-}
-
-/**
- * Fixer node. Durable per-issue checkpoints live in state/fixer.json and state/queue.json (atomic writes).
- * If Omega re-runs this step after a kill, runFixer resumes at the first pending issue: prepareUnit
- * resets the worktree to the last recorded commit, so the interrupted issue is simply redone.
- */
-function fixerTool(deps: WorkflowDeps) {
-  return tool({
-    name: 'fixer',
-    description: 'Fix queued SAFE issues one file at a time, verify, commit locally',
-    inputSchema: { agent: 'string' },
-    execute: async () => {
-      const s = await runFixer(deps.fixer);
-      return { done: s.done, alreadyResolved: s.alreadyResolved, refused: s.refused, stoppedBy: s.stoppedBy ?? null };
-    },
-  });
-}
-
-export function buildWorkflow() {
+export function buildScoutWorkflow() {
   return defineWorkflow({
-    id: 'night-janitor',
-    name: 'Night Janitor: Scout -> Fixer -> Verifier -> Reporter',
-    steps: [
-      inputStep(),
-      toolStep('scout', 'scout', { arguments: { project: 'sonar' } }),
-      toolStep('fixer', 'fixer', { arguments: { agent: 'fixer' } }),
-      toolStep('verifier', 'verifier', { arguments: { agent: 'verifier' } }),
-      toolStep('reporter', 'reporter', { arguments: { agent: 'reporter' } }),
-      outputStep('final', { inputFrom: 'nodes.reporter.content' }),
-    ],
+    id: 'night-janitor-scout',
+    name: 'Night Janitor: Scout',
+    steps: [inputStep(), toolStep('scout', 'scout', { arguments: { project: 'sonar' } }), outputStep('final', { inputFrom: 'nodes.scout.content' })],
   }).workflow;
 }
 
-export async function runNight(deps: WorkflowDeps): Promise<string> {
+/** One fix step and one verify step per unit, in plan order. */
+export function buildUnitsWorkflow(plan: Plan) {
+  const steps: Step[] = [inputStep()];
+  for (const u of plan.units) {
+    steps.push(toolStep(`fix_${u.slug}`, 'fix_unit', { arguments: { file: u.file } }));
+    steps.push(toolStep(`verify_${u.slug}`, 'verify_unit', { arguments: { file: u.file } }));
+  }
+  steps.push(toolStep('reporter', 'reporter', { arguments: { agent: 'reporter' } }));
+  steps.push(outputStep('final', { inputFrom: 'nodes.reporter.content' }));
+  return defineWorkflow({ id: 'night-janitor-units', name: 'Night Janitor: fix and verify each file unit', steps }).workflow;
+}
+
+const ckptFile = (config: Config): string => join(config.stateDir, 'checkpoint.json');
+
+/** Saves each Omega checkpoint atomically and mirrors Omega's events into the run log. */
+function eventHandler(deps: UnitsDeps, saveCheckpoints: boolean) {
+  const path = ckptFile(deps.config);
+  return (event: AgentWorkflowStreamEvent): void => {
+    if (event.kind === 'workflow.checkpointed' && event.checkpoint !== undefined) {
+      if (saveCheckpoints) {
+        writeFileSync(`${path}.tmp`, JSON.stringify({ workflowRunId: event.workflowRunId, checkpoint: event.checkpoint }));
+        renameSync(`${path}.tmp`, path);
+      }
+      const c = event.checkpoint;
+      const detail = { superstep: c.superstep, completed: c.completedNodeIds, next: c.nextNodeIds };
+      deps.runLog.log({ step: 'omega', agent: 'workflow', event: 'omega_checkpoint', detail });
+      return;
+    }
+    const name = LOGGED_EVENTS[event.kind];
+    if (name !== undefined) {
+      const detail = { node: event.nodeId ?? null, attempt: event.attempt ?? null, error: event.error ?? null };
+      deps.runLog.log({ step: 'omega', agent: 'workflow', event: name, detail });
+    }
+  };
+}
+
+function unitsRunner(deps: UnitsDeps): Runner {
+  const tools = new ToolRegistry();
+  tools.register(unitTool('fix_unit', 'Fix one file unit: Tirion fixes, mvn verifies, commits locally', deps.fixUnit));
+  tools.register(unitTool('verify_unit', 'Push the unit branch, open a draft PR, wait for SonarQube', deps.verifyUnit));
+  tools.register(reporterStub(deps.runLog));
+  const runtime = new OmegaRuntime({ tools, providers: new ProviderRegistry() });
+  return new AgentWorkflowRunner({ runtime, agents: [], onEvent: eventHandler(deps, true) });
+}
+
+async function freshRun(deps: UnitsDeps, runner: Runner, plan: Plan): Promise<RunStatus> {
+  deps.runLog.log({ step: 'night', agent: 'workflow', event: 'omega_run_fresh', detail: { units: plan.units.length } });
+  return runner.run(buildUnitsWorkflow(plan), { input: { job: 'night' } });
+}
+
+/** Resume from the saved checkpoint; if Omega refuses, rebuild a fresh graph from the unsettled units. */
+async function resumeRun(deps: UnitsDeps, runner: Runner, plan: Plan): Promise<RunStatus> {
+  const path = ckptFile(deps.config);
+  const { checkpoint } = JSON.parse(readFileSync(path, 'utf8')) as { checkpoint: AgentWorkflowCheckpoint };
+  deps.runLog.log({
+    step: 'night',
+    agent: 'workflow',
+    event: 'omega_resume',
+    detail: { message: `RESUME from superstep=${checkpoint.superstep}`, superstep: checkpoint.superstep, next: checkpoint.nextNodeIds },
+  });
+  try {
+    return await runner.resume(buildUnitsWorkflow(plan), { input: checkpoint.state['input'] ?? null }, { checkpoint });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    deps.runLog.log({ step: 'night', agent: 'workflow', event: 'omega_resume_refused', detail: { reason } });
+    rmSync(path, { force: true });
+    const state = loadFixerState(deps.config.stateDir, nightKey(new Date()));
+    const remaining = remainingPlan(plan, state.units);
+    savePlan(deps.config.stateDir, remaining);
+    return remaining.units.length === 0 ? emptyRun() : freshRun(deps, runner, remaining);
+  }
+}
+
+function emptyRun(): RunStatus {
+  return { status: 'succeeded' };
+}
+
+/** Run (or resume) the units workflow from state/plan.json. Returns Omega's run status. */
+export async function runUnits(deps: UnitsDeps, runner: Runner = unitsRunner(deps)): Promise<string> {
+  const plan = loadPlan(deps.config.stateDir);
+  const path = ckptFile(deps.config);
+  if (plan === undefined || plan.units.length === 0) {
+    deps.runLog.log({ step: 'night', agent: 'workflow', event: 'no_units', detail: null });
+    rmSync(path, { force: true });
+    return 'succeeded';
+  }
+  const result = existsSync(path) ? await resumeRun(deps, runner, plan) : await freshRun(deps, runner, plan);
+  deps.runLog.log({ step: 'night', agent: 'workflow', event: 'omega_finished', detail: { status: result.status } });
+  if (result.status === 'succeeded') rmSync(path, { force: true });
+  return result.status;
+}
+
+async function runScoutWorkflow(deps: NightDeps): Promise<void> {
+  const tools = new ToolRegistry();
+  tools.register(tool({ name: 'scout', description: 'Scout and plan', inputSchema: { project: 'string' }, execute: async () => deps.scoutAndPlan() }));
+  const runtime = new OmegaRuntime({ tools, providers: new ProviderRegistry() });
+  const runner = new AgentWorkflowRunner({ runtime, agents: [], onEvent: eventHandler(deps, false) });
+  const result = await runner.run(buildScoutWorkflow(), { input: { job: 'scout' } });
+  if (result.status !== 'succeeded') throw new Error(`scout workflow ${result.status}`);
+}
+
+export async function runNight(deps: NightDeps): Promise<string> {
   const { config, runLog } = deps;
   mkdirSync(config.stateDir, { recursive: true });
-  const ckptPath = join(config.stateDir, 'checkpoint.json');
-
-  const onEvent = (event: AgentWorkflowStreamEvent): void => {
-    if (event.kind !== 'workflow.checkpointed') return;
-    writeFileSync(`${ckptPath}.tmp`, JSON.stringify({ workflowRunId: event.workflowRunId, checkpoint: event.checkpoint }));
-    renameSync(`${ckptPath}.tmp`, ckptPath);
-  };
-
-  const tools = new ToolRegistry();
-  tools.register(scoutTool(deps));
-  tools.register(fixerTool(deps));
-  tools.register(stubTool('verifier', 'verifier', runLog));
-  tools.register(stubTool('reporter', 'reporter', runLog));
-  const runtime = new OmegaRuntime({ tools, providers: new ProviderRegistry() });
-  const runner = new AgentWorkflowRunner({ runtime, agents: [], onEvent });
-  const workflow = buildWorkflow();
-
   if (existsSync(config.stopFile)) {
     runLog.log({ step: 'night', agent: 'workflow', event: 'stopped', detail: `stop file ${config.stopFile} present` });
     return 'stopped';
   }
-  const result = await startOrResume(runner, workflow, ckptPath, runLog);
-  runLog.log({ step: 'night', agent: 'workflow', event: 'finished', detail: { status: result.status } });
-  if (result.status === 'succeeded') rmSync(ckptPath, { force: true });
-  return result.status;
-}
-
-async function startOrResume(
-  runner: AgentWorkflowRunner,
-  workflow: ReturnType<typeof buildWorkflow>,
-  ckptPath: string,
-  runLog: RunLog,
-): Promise<AgentWorkflowRunOutput> {
-  if (!existsSync(ckptPath)) {
-    runLog.log({ step: 'night', agent: 'workflow', event: 'run_fresh', detail: null });
-    return runner.run(workflow, { input: { job: 'night' } });
-  }
-  const { checkpoint } = JSON.parse(readFileSync(ckptPath, 'utf8')) as {
-    checkpoint: AgentWorkflowCheckpoint;
-  };
-  runLog.log({ step: 'night', agent: 'workflow', event: 'resume', detail: { superstep: checkpoint.superstep } });
-  return runner.resume(workflow, { input: checkpoint.state.input ?? null }, { checkpoint });
+  const resuming = existsSync(ckptFile(config)) && loadPlan(config.stateDir) !== undefined;
+  if (!resuming) await runScoutWorkflow(deps);
+  return runUnits(deps);
 }

@@ -10,6 +10,13 @@ export interface SonarIssue {
   readonly type?: string;
 }
 
+export interface SonarPr {
+  readonly key: string;
+  readonly commit?: { readonly sha?: string };
+  readonly analysisDate?: string;
+  readonly status?: { readonly qualityGateStatus?: string };
+}
+
 interface IssuesPage {
   readonly total: number;
   readonly p: number;
@@ -86,6 +93,27 @@ export class SonarClient {
       if (data.issues.length === 0 || issues.length >= total || issues.length >= SEARCH_LIMIT) break;
     }
     return { issues, total };
+  }
+
+  /** Open issues on one pull request's analysis. */
+  async fetchOpenPrIssues(project: string, pullRequest: number): Promise<SonarIssue[]> {
+    return (await this.fetchPages(project, `&pullRequest=${pullRequest}`)).issues;
+  }
+
+  async listPullRequests(project: string): Promise<SonarPr[]> {
+    const base = this.opts.baseUrl.replace(/\/$/, '');
+    const data = (await this.getJson(`${base}/api/project_pull_requests/list?project=${encodeURIComponent(project)}`)) as {
+      pullRequests?: SonarPr[];
+    };
+    return data.pullRequests ?? [];
+  }
+
+  /** Quality gate status (OK / ERROR / ...) of a pull request's analysis. */
+  async pullRequestGate(project: string, pullRequest: number): Promise<string> {
+    const base = this.opts.baseUrl.replace(/\/$/, '');
+    const url = `${base}/api/qualitygates/project_status?projectKey=${encodeURIComponent(project)}&pullRequest=${pullRequest}`;
+    const data = (await this.getJson(url)) as { projectStatus?: { status?: string } };
+    return data.projectStatus?.status ?? 'NONE';
   }
 
   /** Fetch every open issue. Past the 10k API cap, split by rule so nothing is silently missed. */

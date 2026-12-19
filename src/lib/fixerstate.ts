@@ -5,7 +5,19 @@ export interface UnitState {
   branch: string;
   /** SHA of the last commit recorded for this unit; a resumed unit resets to it. */
   lastCommit?: string;
+  /** Verifier outcome; absent until the unit was verified. */
+  status?: UnitStatus;
+  reason?: string;
+  /** Branch SHA and time of our last push, used to tell fresh Sonar analyses from stale ones. */
+  pushedSha?: string;
+  pushedAt?: string;
+  prNumber?: number;
 }
+
+export type UnitStatus = 'verified' | 'needs-you' | 'no-commits';
+
+/** Units the Verifier has settled; the plan and the resume fallback skip them. */
+export const SETTLED: readonly UnitStatus[] = ['verified', 'needs-you', 'no-commits'];
 
 export interface FixerState {
   /** Night this state belongs to; cost and PR counts reset when it changes. */

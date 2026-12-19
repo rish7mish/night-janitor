@@ -23,6 +23,8 @@ export interface Config {
   readonly stateDir: string;
   readonly runsDir: string;
   readonly worktreesDir: string;
+  readonly verifyPollMs: number;
+  readonly verifyTimeoutMs: number;
   readonly gitName: string;
   readonly gitEmail: string;
   readonly tirionBin: string;
@@ -80,6 +82,8 @@ export function loadConfig(env: Env = process.env): Config {
     stateDir: env['STATE_DIR'] ?? 'state',
     runsDir: env['RUNS_DIR'] ?? 'runs',
     worktreesDir: env['WORKTREES_DIR'] ?? 'worktrees',
+    verifyPollMs: positiveNumber(env['VERIFY_POLL_MS'], 30_000, 'VERIFY_POLL_MS'),
+    verifyTimeoutMs: positiveNumber(env['VERIFY_TIMEOUT_MS'], 1_200_000, 'VERIFY_TIMEOUT_MS'),
     gitName: env['JANITOR_GIT_NAME'] ?? 'Night Janitor',
     gitEmail: env['JANITOR_GIT_EMAIL'] ?? '159567093+rish7mish@users.noreply.github.com',
     tirionBin: env['FIXER_TIRION_BIN'] ?? 'tirion',

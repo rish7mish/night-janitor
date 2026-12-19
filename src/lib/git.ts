@@ -45,6 +45,36 @@ export function unitSlug(file: string): string {
     .replace(/[\\/]/g, '__');
 }
 
+/** What the Verifier needs for pushing a unit's branch. Never forces. */
+export interface PushOps {
+  /** Author emails of commits on the branch that are not on the base ref. */
+  branchAuthors(branch: string): Promise<string[]>;
+  branchSha(branch: string): Promise<string>;
+  /** SHA of the branch on origin, or undefined when it is not there. */
+  remoteSha(branch: string): Promise<string | undefined>;
+  push(branch: string): Promise<void>;
+}
+
+export function createPushOps(exec: Exec, repoPath: string, env: Record<string, string>, baseRef = 'origin/main'): PushOps {
+  const git = async (args: string[]): Promise<string> => {
+    const r = await exec('git', args, { cwd: repoPath, timeoutMs: 120_000, env });
+    if (r.exitCode !== 0) throw new Error(`git ${args[0] ?? ''} failed: ${r.stderr.trim().slice(0, 300)}`);
+    return r.stdout;
+  };
+  const lines = (s: string): string[] => s.split('\n').map((l) => l.trim()).filter((l) => l !== '');
+  return {
+    branchAuthors: async (branch) => lines(await git(['log', `${baseRef}..${branch}`, '--format=%ae'])),
+    branchSha: async (branch) => (await git(['rev-parse', `refs/heads/${branch}`])).trim(),
+    async remoteSha(branch) {
+      const out = await git(['ls-remote', 'origin', `refs/heads/${branch}`]);
+      return lines(out)[0]?.split(/\s+/)[0];
+    },
+    async push(branch) {
+      await git(['push', 'origin', branch]);
+    },
+  };
+}
+
 export interface GitIdentity {
   readonly name: string;
   readonly email: string;

@@ -7,21 +7,16 @@ import { runScout } from './agents/scout.js';
 import type { ScoutResult, Summary } from './agents/scout.js';
 import { runFixer } from './agents/fixer.js';
 import type { FixerSummary } from './agents/fixer.js';
-import { createFixerDeps } from './fixerdeps.js';
+import { verifyUnit } from './agents/verifier.js';
+import { createFixerDeps, createNightDeps, createVerifierDeps, requireSonar } from './fixerdeps.js';
 import { parseFixArgs } from './lib/args.js';
 import { createRunLog } from './lib/runlog.js';
-import type { RunLogKind } from './lib/runlog.js';
-import { SonarClient } from './lib/sonar.js';
+import type { RunLog, RunLogKind } from './lib/runlog.js';
 import { runNight } from './workflow.js';
 
 function logKind(command: string | undefined): RunLogKind {
   if (command === 'scout') return 'scout-dryrun';
   return command === 'fix' ? 'fix' : 'night';
-}
-
-function makeSonar(config: Config): SonarClient {
-  if (config.sonarToken === '') throw new Error('SONAR_TOKEN is not set (put it in .env)');
-  return new SonarClient({ baseUrl: config.sonarBaseUrl, token: config.sonarToken });
 }
 
 function makeRunLog(config: Config, command: string | undefined) {
@@ -31,6 +26,17 @@ function makeRunLog(config: Config, command: string | undefined) {
 function printFixer(s: FixerSummary): void {
   console.log(`fixer: done=${s.done} already-resolved=${s.alreadyResolved} refused=${s.refused} skipped=${s.skipped}`);
   console.log(`cost tonight: $${s.costUsd.toFixed(2)}${s.stoppedBy === undefined ? '' : `; stopped by ${s.stoppedBy}`}`);
+}
+
+async function runFixCommand(config: Config, runLog: RunLog, argv: readonly string[]): Promise<void> {
+  const args = parseFixArgs(argv);
+  if (args.verify === true && args.file === undefined) throw new Error('--verify needs --file <path>');
+  const verifier = args.verify === true ? createVerifierDeps(config, runLog, requireSonar(config)) : undefined;
+  printFixer(await runFixer(createFixerDeps(config, runLog), args));
+  if (verifier !== undefined && args.file !== undefined) {
+    const o = await verifyUnit(verifier, args.file);
+    console.log(`verifier: ${o.status}${o.pr === undefined ? '' : ` PR #${o.pr}`}${o.reason === undefined ? '' : ` (${o.reason})`}`);
+  }
 }
 
 /** Locale-independent code-unit ordering, so output is deterministic. */
@@ -64,17 +70,16 @@ async function main(): Promise<void> {
   const command = process.argv[2];
   const runLog = makeRunLog(config, command);
   if (command === 'scout') {
-    const sonar = makeSonar(config);
+    const sonar = requireSonar(config);
     const result = await runScout(config, {
       runLog,
       fetchIssues: () => sonar.fetchAllOpenIssues(config.sonarProject),
     });
     printScout(result);
   } else if (command === 'fix') {
-    printFixer(await runFixer(createFixerDeps(config, runLog), parseFixArgs(process.argv.slice(3))));
+    await runFixCommand(config, runLog, process.argv.slice(3));
   } else if (command === 'night') {
-    const sonar = makeSonar(config);
-    console.log(`night: ${await runNight({ config, runLog, sonar, fixer: createFixerDeps(config, runLog) })}`);
+    console.log(`night: ${await runNight(createNightDeps(config, runLog))}`);
   } else {
     throw new Error('usage: index.ts <scout|fix|night>');
   }

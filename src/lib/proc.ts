@@ -50,6 +50,12 @@ export function toolEnv(parent: Env): Record<string, string> {
   return out;
 }
 
+/** Constant mvn command. On Windows mvn is a .cmd file, so it goes through cmd.exe with a fixed string (no shell:true, no input). */
+export function mvnTestCommand(platform: string = process.platform): { command: string; args: string[] } {
+  if (platform === 'win32') return { command: 'cmd.exe', args: ['/d', '/s', '/c', 'mvn -q -B test'] };
+  return { command: 'mvn', args: ['-q', '-B', 'test'] };
+}
+
 function killTree(child: ChildProcess): void {
   if (child.pid !== undefined && process.platform === 'win32') {
     spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });

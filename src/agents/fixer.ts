@@ -199,7 +199,7 @@ function recordOutcome(run: RunCtx, unit: WorkUnit, entry: QueueEntry, result: A
     const unitState = run.state.units[unit.file];
     if (unitState !== undefined) unitState.lastCommit = result.sha;
     save(run);
-    updateEntry(config.stateDir, entry.key, { status: 'done', commit: result.sha });
+    updateEntry(config.stateDir, entry.key, { status: 'done', commit: result.sha, costUsd: base.costUsd });
     run.summary.done++;
     emit(run, 'issue_outcome', { outcome: 'done', commit: result.sha, ...base }, entry.key);
     emit(run, 'checkpoint', { unit: unit.file, lastCommit: result.sha }, entry.key);
