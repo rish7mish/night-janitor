@@ -1,0 +1,34 @@
+{
+  "name": "night-janitor",
+  "version": "0.1.0",
+  "description": "Overnight agent team that fixes safe SonarQube Cloud issues on a fork and opens PRs.",
+  "license": "MIT",
+  "author": "Rishabh Mishra",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "scout": "tsx src/index.ts scout",
+    "night": "tsx src/index.ts night",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "^1.5.0",
+    "@future-agi/omega-memory": "^1.5.0",
+    "@future-agi/omega-sdk": "^1.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "esbuild@0.21.5": true
+  }
+}

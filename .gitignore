@@ -1,0 +1,7 @@
+.env
+node_modules/
+state/
+worktrees/
+dist/
+STOP
+# runs/ is intentionally NOT ignored: run logs are committed as evidence.
