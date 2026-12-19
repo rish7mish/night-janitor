@@ -1,0 +1,276 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import type { Config } from '../config.js';
+import { unitSlug } from '../lib/git.js';
+import type { GitOps } from '../lib/git.js';
+import { loadFixerState, nightKey, saveFixerState } from '../lib/fixerstate.js';
+import type { FixerState } from '../lib/fixerstate.js';
+import type { ExecResult } from '../lib/proc.js';
+import type { RunLog } from '../lib/runlog.js';
+import { buildPrompt, parseCost, saysNotPresent } from '../lib/tirion.js';
+import type { TirionRunner } from '../lib/tirion.js';
+import { checkDiff } from './diffguard.js';
+import { groupByFile, loadQueue, updateEntry } from './scout.js';
+import type { QueueEntry, WorkUnit } from './scout.js';
+
+export interface FixerDeps {
+  readonly config: Config;
+  readonly runLog: RunLog;
+  readonly git: GitOps;
+  readonly tirion: TirionRunner;
+  /** Runs `mvn -q -B test` in the worktree. */
+  readonly verify: (worktree: string) => Promise<ExecResult>;
+  readonly now?: () => Date;
+}
+
+export interface FixerOptions {
+  /** Only this unit (repo-relative file). */
+  readonly file?: string;
+  /** Maximum number of issues to attempt in this run. */
+  readonly limit?: number;
+}
+
+export type StopReason = 'stop-file' | 'max-cost' | 'max-prs' | 'limit';
+
+export interface FixerSummary {
+  done: number;
+  alreadyResolved: number;
+  refused: number;
+  skipped: number;
+  costUsd: number;
+  stoppedBy?: StopReason;
+}
+
+interface RunCtx {
+  readonly deps: FixerDeps;
+  readonly state: FixerState;
+  readonly summary: FixerSummary;
+  remaining: number;
+}
+
+type AttemptResult =
+  | { readonly kind: 'committed'; readonly sha: string }
+  | { readonly kind: 'resolved'; readonly reason: string }
+  | { readonly kind: 'refused'; readonly reason: string }
+  | { readonly kind: 'tests-failed'; readonly output: string };
+
+const MAX_FAILURE_CHARS = 4000;
+
+/** Pure: why the Fixer must stop before the next step, if it must. */
+export function stopReason(
+  config: Pick<Config, 'stopFile' | 'maxCostUsd' | 'maxPrsPerNight'>,
+  state: Pick<FixerState, 'costUsd' | 'startedUnits'>,
+  startsNewUnit: boolean,
+): StopReason | undefined {
+  if (existsSync(config.stopFile)) return 'stop-file';
+  if (state.costUsd >= config.maxCostUsd) return 'max-cost';
+  if (startsNewUnit && state.startedUnits.length >= config.maxPrsPerNight) return 'max-prs';
+  return undefined;
+}
+
+/** 7 numbered lines around the issue line, or undefined when the file cannot be read. */
+export function readSnippet(path: string, line: number): string | undefined {
+  if (!existsSync(path)) return undefined;
+  const all = readFileSync(path, 'utf8').split(/\r?\n/);
+  const from = Math.max(1, line - 3);
+  const to = Math.min(all.length, line + 3);
+  const out: string[] = [];
+  for (let n = from; n <= to; n++) out.push(`${n}: ${all[n - 1] ?? ''}`);
+  return out.join('\n');
+}
+
+export function commitMessage(entry: QueueEntry): string {
+  return `fix(sonar): ${entry.rule} ${entry.file}:${entry.line} [${entry.key}]`;
+}
+
+function isPending(stateDir: string, key: string): boolean {
+  return loadQueue(stateDir).find((e) => e.key === key)?.status === 'pending';
+}
+
+function emit(run: RunCtx, event: string, detail: unknown, issueKey?: string): void {
+  run.deps.runLog.log({ step: 'fixer', agent: 'fixer', event, detail, ...(issueKey === undefined ? {} : { issueKey }) });
+}
+
+function save(run: RunCtx): void {
+  saveFixerState(run.deps.config.stateDir, run.state);
+}
+
+function unitPaths(config: Config, file: string): { slug: string; wt: string; branch: string } {
+  const slug = unitSlug(file);
+  return { slug, wt: resolve(config.worktreesDir, slug), branch: `janitor/${slug}` };
+}
+
+/**
+ * Create or reuse the unit's worktree and make it clean. Idempotent: after a crash it first adopts a
+ * commit that was made but not yet recorded, then resets to the last recorded commit (or base).
+ */
+async function prepareUnit(run: RunCtx, unit: WorkUnit): Promise<string> {
+  const { git, config } = run.deps;
+  const { wt, branch } = unitPaths(config, unit.file);
+  await git.ensureWorktree({ path: wt, branch });
+  const unitState = (run.state.units[unit.file] ??= { branch });
+  const head = await git.head(wt);
+  if (head !== unitState.lastCommit) await adoptUnrecordedCommit(run, unit, wt, head);
+  const target = unitState.lastCommit ?? git.baseRef;
+  await git.resetTo(wt, target);
+  save(run);
+  emit(run, 'worktree_ready', { file: unit.file, branch, resetTo: target });
+  return wt;
+}
+
+async function adoptUnrecordedCommit(run: RunCtx, unit: WorkUnit, wt: string, head: string): Promise<void> {
+  const message = await run.deps.git.headMessage(wt);
+  const hit = unit.entries.find((e) => message.includes(`[${e.key}]`));
+  if (hit === undefined) return;
+  const unitState = run.state.units[unit.file];
+  if (unitState === undefined) return;
+  unitState.lastCommit = head;
+  save(run);
+  updateEntry(run.deps.config.stateDir, hit.key, { status: 'done', commit: head });
+  run.summary.done++;
+  emit(run, 'recovered_commit', { commit: head }, hit.key);
+}
+
+function addCost(run: RunCtx, stdout: string, stderr: string, key: string): number {
+  const cost = parseCost(stdout) ?? parseCost(stderr);
+  if (cost === undefined) {
+    emit(run, 'cost_unparsed', 'no $ amount on the final line; counted as 0', key);
+    return 0;
+  }
+  run.state.costUsd += cost;
+  save(run);
+  return cost;
+}
+
+async function attemptFix(run: RunCtx, wt: string, entry: QueueEntry, failure: string | undefined, attempt: number): Promise<AttemptResult> {
+  const { git, tirion, verify } = run.deps;
+  const snippet = readSnippet(join(wt, entry.file), entry.line);
+  if (snippet === undefined) return { kind: 'refused', reason: 'target file not found in worktree' };
+
+  const t = await tirion(wt, buildPrompt({ ...entry, snippet, failure }));
+  const cost = addCost(run, t.stdout, t.stderr, entry.key);
+  emit(run, 'tirion', { attempt, durationMs: t.durationMs, exitCode: t.exitCode, timedOut: t.timedOut, costUsd: cost }, entry.key);
+  if (t.timedOut || t.exitCode !== 0) {
+    await git.revert(wt);
+    return { kind: 'refused', reason: t.timedOut ? 'tirion timed out' : `tirion exited with ${t.exitCode}` };
+  }
+
+  const guard = checkDiff({
+    files: await git.changedFiles(wt),
+    lines: await git.diffLines(wt),
+    target: entry.file,
+    issueLine: entry.line,
+    rule: entry.rule,
+  });
+  emit(run, 'diff_guard', guard, entry.key);
+  const notPresent = saysNotPresent(t.stdout);
+  if (guard.verdict === 'empty') return { kind: 'resolved', reason: notPresent ? 'NOT_PRESENT' : 'empty diff' };
+  if (notPresent || guard.verdict === 'reject') {
+    await git.revert(wt);
+    const reason = guard.verdict === 'reject' ? guard.reason : 'tirion said NOT_PRESENT but changed files';
+    return { kind: 'refused', reason };
+  }
+  return verifyAndCommit(run, wt, entry, attempt, verify);
+}
+
+async function verifyAndCommit(
+  run: RunCtx,
+  wt: string,
+  entry: QueueEntry,
+  attempt: number,
+  verify: FixerDeps['verify'],
+): Promise<AttemptResult> {
+  const started = Date.now();
+  const v = await verify(wt);
+  emit(run, 'verify', { attempt, exitCode: v.exitCode, timedOut: v.timedOut, durationMs: Date.now() - started }, entry.key);
+  if (v.exitCode === 0 && !v.timedOut) {
+    const sha = await run.deps.git.commit(wt, entry.file, commitMessage(entry));
+    return { kind: 'committed', sha };
+  }
+  await run.deps.git.revert(wt);
+  if (v.timedOut) return { kind: 'refused', reason: 'mvn test timed out' };
+  return { kind: 'tests-failed', output: `${v.stdout}\n${v.stderr}`.trim().slice(-MAX_FAILURE_CHARS) };
+}
+
+function recordOutcome(run: RunCtx, unit: WorkUnit, entry: QueueEntry, result: AttemptResult, startedMs: number, costBefore: number): void {
+  const { config } = run.deps;
+  const base = { durationMs: Date.now() - startedMs, costUsd: Number((run.state.costUsd - costBefore).toFixed(4)) };
+  if (result.kind === 'committed') {
+    const unitState = run.state.units[unit.file];
+    if (unitState !== undefined) unitState.lastCommit = result.sha;
+    save(run);
+    updateEntry(config.stateDir, entry.key, { status: 'done', commit: result.sha });
+    run.summary.done++;
+    emit(run, 'issue_outcome', { outcome: 'done', commit: result.sha, ...base }, entry.key);
+    emit(run, 'checkpoint', { unit: unit.file, lastCommit: result.sha }, entry.key);
+    return;
+  }
+  const resolved = result.kind === 'resolved';
+  const reason = result.kind === 'tests-failed' ? 'tests failed after retry' : (result as { reason: string }).reason;
+  updateEntry(config.stateDir, entry.key, { status: resolved ? 'already-resolved' : 'refused', reason });
+  if (resolved) run.summary.alreadyResolved++;
+  else run.summary.refused++;
+  emit(run, 'issue_outcome', { outcome: resolved ? 'already-resolved' : 'refused', reason, ...base }, entry.key);
+}
+
+async function fixIssue(run: RunCtx, unit: WorkUnit, wt: string, entry: QueueEntry): Promise<void> {
+  const started = Date.now();
+  const costBefore = run.state.costUsd;
+  emit(run, 'issue_start', { rule: entry.rule, file: entry.file, line: entry.line }, entry.key);
+  let result = await attemptFix(run, wt, entry, undefined, 1);
+  if (result.kind === 'tests-failed') result = await attemptFix(run, wt, entry, result.output, 2);
+  recordOutcome(run, unit, entry, result, started, costBefore);
+}
+
+/** Returns a StopReason when the unit was cut short. */
+async function processUnit(run: RunCtx, unit: WorkUnit): Promise<StopReason | undefined> {
+  const { config } = run.deps;
+  const isNew = !run.state.startedUnits.includes(unit.file);
+  const early = limitStop(run, isNew);
+  if (early !== undefined) return early;
+  if (isNew) {
+    run.state.startedUnits.push(unit.file);
+    save(run);
+  }
+  const wt = await prepareUnit(run, unit);
+  emit(run, 'unit_start', { file: unit.file, issues: unit.entries.length });
+  for (const entry of unit.entries) {
+    if (!isPending(config.stateDir, entry.key)) {
+      run.summary.skipped++;
+      continue;
+    }
+    const stop = limitStop(run, false);
+    if (stop !== undefined) return stop;
+    run.remaining--;
+    await fixIssue(run, unit, wt, entry);
+  }
+  emit(run, 'unit_end', { file: unit.file });
+  return undefined;
+}
+
+function limitStop(run: RunCtx, startsNewUnit: boolean): StopReason | undefined {
+  const reason = run.remaining <= 0 ? 'limit' : stopReason(run.deps.config, run.state, startsNewUnit);
+  if (reason !== undefined) emit(run, 'stopped', { reason, costUsd: run.state.costUsd, unitsStarted: run.state.startedUnits.length });
+  return reason;
+}
+
+export async function runFixer(deps: FixerDeps, opts: FixerOptions = {}): Promise<FixerSummary> {
+  const { config } = deps;
+  await deps.git.verifyOrigin();
+  await deps.git.fetchOrigin();
+  const state = loadFixerState(config.stateDir, nightKey((deps.now ?? (() => new Date()))()));
+  const summary: FixerSummary = { done: 0, alreadyResolved: 0, refused: 0, skipped: 0, costUsd: state.costUsd };
+  const run: RunCtx = { deps, state, summary, remaining: opts.limit ?? Number.POSITIVE_INFINITY };
+  const units = groupByFile(loadQueue(config.stateDir)).filter((u) => opts.file === undefined || u.file === opts.file);
+  emit(run, 'fixer_start', { units: units.length, file: opts.file ?? null, limit: opts.limit ?? null });
+  for (const unit of units) {
+    const stop = await processUnit(run, unit);
+    if (stop !== undefined) {
+      summary.stoppedBy = stop;
+      break;
+    }
+  }
+  summary.costUsd = state.costUsd;
+  emit(run, 'fixer_end', summary);
+  return summary;
+}

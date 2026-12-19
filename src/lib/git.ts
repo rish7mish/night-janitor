@@ -1,0 +1,101 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { assertForkOnly } from '../config.js';
+import { parseDiffU0 } from '../agents/diffguard.js';
+import type { ChangedLine } from '../agents/diffguard.js';
+import type { Exec } from './proc.js';
+
+export interface WorktreeSpec {
+  readonly path: string;
+  readonly branch: string;
+}
+
+/** Everything the Fixer needs from git. Tests replace it with a fake. */
+export interface GitOps {
+  /** Ref a fresh unit starts from, and what an unrecorded unit resets to. */
+  readonly baseRef: string;
+  /** Throws unless origin of the target clone is the fork. */
+  verifyOrigin(): Promise<void>;
+  fetchOrigin(): Promise<void>;
+  /** Create the worktree and branch if missing; reuse them otherwise. */
+  ensureWorktree(spec: WorktreeSpec): Promise<void>;
+  head(wt: string): Promise<string>;
+  headMessage(wt: string): Promise<string>;
+  /** `git reset --hard <ref>` then `git clean -fd`. */
+  resetTo(wt: string, ref: string): Promise<void>;
+  /** Discard every uncommitted change, including new files. */
+  revert(wt: string): Promise<void>;
+  changedFiles(wt: string): Promise<string[]>;
+  diffLines(wt: string): Promise<ChangedLine[]>;
+  commit(wt: string, file: string, message: string): Promise<string>;
+}
+
+/** `owner/repo` from an https or ssh GitHub remote URL. */
+export function parseRepoSlug(url: string): string {
+  const m = /github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/.exec(url.trim());
+  if (m?.[1] === undefined) throw new Error('origin is not a recognizable GitHub remote');
+  return m[1];
+}
+
+/** One worktree per file: path with the Maven source prefix and `.java` dropped, `/` becomes `__`. */
+export function unitSlug(file: string): string {
+  return file
+    .replace(/^src\/main\/java\//, '')
+    .replace(/\.java$/, '')
+    .replace(/[\\/]/g, '__');
+}
+
+export function createGit(exec: Exec, repoPath: string, env: Record<string, string>, baseRef = 'origin/main'): GitOps {
+  const git = async (cwd: string, args: string[]): Promise<string> => {
+    const r = await exec('git', args, { cwd, timeoutMs: 120_000, env });
+    if (r.exitCode !== 0) throw new Error(`git ${args[0] ?? ''} failed: ${r.stderr.trim().slice(0, 300)}`);
+    return r.stdout;
+  };
+  const branchExists = async (branch: string): Promise<boolean> => {
+    const r = await exec('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: repoPath, timeoutMs: 30_000, env });
+    return r.exitCode === 0;
+  };
+  const head = async (wt: string): Promise<string> => (await git(wt, ['rev-parse', 'HEAD'])).trim();
+  const resetTo = async (wt: string, ref: string): Promise<void> => {
+    await git(wt, ['reset', '--hard', ref]);
+    await git(wt, ['clean', '-fd']);
+  };
+  return {
+    baseRef,
+    async verifyOrigin() {
+      assertForkOnly(parseRepoSlug(await git(repoPath, ['remote', 'get-url', 'origin'])));
+    },
+    async fetchOrigin() {
+      await git(repoPath, ['fetch', 'origin']);
+    },
+    async ensureWorktree(spec) {
+      if (existsSync(join(spec.path, '.git'))) return;
+      await git(repoPath, ['worktree', 'prune']);
+      const args = (await branchExists(spec.branch))
+        ? ['worktree', 'add', spec.path, spec.branch]
+        : ['worktree', 'add', '-b', spec.branch, spec.path, baseRef];
+      await git(repoPath, args);
+    },
+    head,
+    async headMessage(wt) {
+      return git(wt, ['log', '-1', '--format=%B']);
+    },
+    resetTo,
+    revert: (wt) => resetTo(wt, 'HEAD'),
+    async changedFiles(wt) {
+      const out = await git(wt, ['status', '--porcelain', '-uall']);
+      return out
+        .split('\n')
+        .filter((l) => l.trim() !== '')
+        .map((l) => l.slice(3).replace(/^.* -> /, '').replace(/\r$/, ''));
+    },
+    async diffLines(wt) {
+      return parseDiffU0(await git(wt, ['diff', '-U0', '--no-color', 'HEAD']));
+    },
+    async commit(wt, file, message) {
+      await git(wt, ['add', '--', file]);
+      await git(wt, ['commit', '-m', message]);
+      return head(wt);
+    },
+  };
+}

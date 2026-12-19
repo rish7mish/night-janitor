@@ -5,16 +5,32 @@ import { loadConfig } from './config.js';
 import type { Config } from './config.js';
 import { runScout } from './agents/scout.js';
 import type { ScoutResult, Summary } from './agents/scout.js';
+import { runFixer } from './agents/fixer.js';
+import type { FixerSummary } from './agents/fixer.js';
+import { createFixerDeps } from './fixerdeps.js';
+import { parseFixArgs } from './lib/args.js';
 import { createRunLog } from './lib/runlog.js';
+import type { RunLogKind } from './lib/runlog.js';
 import { SonarClient } from './lib/sonar.js';
 import { runNight } from './workflow.js';
 
-function makeContext(config: Config, command: string | undefined) {
+function logKind(command: string | undefined): RunLogKind {
+  if (command === 'scout') return 'scout-dryrun';
+  return command === 'fix' ? 'fix' : 'night';
+}
+
+function makeSonar(config: Config): SonarClient {
   if (config.sonarToken === '') throw new Error('SONAR_TOKEN is not set (put it in .env)');
-  const kind = command === 'scout' ? 'scout-dryrun' : 'night';
-  const runLog = createRunLog(config.runsDir, randomUUID(), () => new Date(), kind);
-  const sonar = new SonarClient({ baseUrl: config.sonarBaseUrl, token: config.sonarToken });
-  return { runLog, sonar };
+  return new SonarClient({ baseUrl: config.sonarBaseUrl, token: config.sonarToken });
+}
+
+function makeRunLog(config: Config, command: string | undefined) {
+  return createRunLog(config.runsDir, randomUUID(), () => new Date(), logKind(command));
+}
+
+function printFixer(s: FixerSummary): void {
+  console.log(`fixer: done=${s.done} already-resolved=${s.alreadyResolved} refused=${s.refused} skipped=${s.skipped}`);
+  console.log(`cost tonight: $${s.costUsd.toFixed(2)}${s.stoppedBy === undefined ? '' : `; stopped by ${s.stoppedBy}`}`);
 }
 
 /** Locale-independent code-unit ordering, so output is deterministic. */
@@ -46,17 +62,21 @@ async function main(): Promise<void> {
   if (existsSync('.env')) loadEnvFile('.env');
   const config = loadConfig();
   const command = process.argv[2];
-  const { runLog, sonar } = makeContext(config, command);
+  const runLog = makeRunLog(config, command);
   if (command === 'scout') {
+    const sonar = makeSonar(config);
     const result = await runScout(config, {
       runLog,
       fetchIssues: () => sonar.fetchAllOpenIssues(config.sonarProject),
     });
     printScout(result);
+  } else if (command === 'fix') {
+    printFixer(await runFixer(createFixerDeps(config, runLog), parseFixArgs(process.argv.slice(3))));
   } else if (command === 'night') {
-    console.log(`night: ${await runNight({ config, runLog, sonar })}`);
+    const sonar = makeSonar(config);
+    console.log(`night: ${await runNight({ config, runLog, sonar, fixer: createFixerDeps(config, runLog) })}`);
   } else {
-    throw new Error('usage: index.ts <scout|night>');
+    throw new Error('usage: index.ts <scout|fix|night>');
   }
 }
 

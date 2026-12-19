@@ -1,0 +1,419 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { commitMessage, runFixer } from '../src/agents/fixer.js';
+import type { FixerDeps, FixerOptions } from '../src/agents/fixer.js';
+import type { ChangedLine } from '../src/agents/diffguard.js';
+import { loadQueue, saveQueue } from '../src/agents/scout.js';
+import type { QueueEntry } from '../src/agents/scout.js';
+import { loadConfig } from '../src/config.js';
+import { loadFixerState, nightKey } from '../src/lib/fixerstate.js';
+import { unitSlug } from '../src/lib/git.js';
+import type { GitOps } from '../src/lib/git.js';
+import type { ExecResult } from '../src/lib/proc.js';
+import { createRunLog } from '../src/lib/runlog.js';
+import type { TirionResult } from '../src/lib/tirion.js';
+
+const FILE = 'src/main/java/org/joda/time/Partial.java';
+const OTHER = 'src/main/java/org/joda/time/Period.java';
+const MARKER = 'SECRET_SNIPPET_MARKER';
+
+class FakeGit implements GitOps {
+  baseRef = 'origin/main';
+  files: string[] = [];
+  lines: ChangedLine[] = [];
+  headSha = 'base';
+  message = '';
+  calls: string[] = [];
+  commits: string[] = [];
+  async verifyOrigin() {
+    this.calls.push('verifyOrigin');
+  }
+  async fetchOrigin() {
+    this.calls.push('fetch');
+  }
+  async ensureWorktree() {
+    this.calls.push('ensure');
+  }
+  async head() {
+    return this.headSha;
+  }
+  async headMessage() {
+    return this.message;
+  }
+  async resetTo(_wt: string, ref: string) {
+    this.calls.push(`reset:${ref}`);
+    this.headSha = ref;
+    this.files = [];
+    this.lines = [];
+  }
+  async revert() {
+    this.calls.push('revert');
+    this.files = [];
+    this.lines = [];
+  }
+  async changedFiles() {
+    return this.files;
+  }
+  async diffLines() {
+    return this.lines;
+  }
+  async commit(_wt: string, _file: string, message: string) {
+    this.commits.push(message);
+    this.headSha = `sha${this.commits.length}`;
+    this.files = [];
+    this.lines = [];
+    return this.headSha;
+  }
+}
+
+const ok: ExecResult = { exitCode: 0, stdout: '', stderr: '', timedOut: false };
+const entry = (key: string, file: string, line: number, status: QueueEntry['status'] = 'pending'): QueueEntry => ({
+  key,
+  rule: 'java:S1905',
+  file,
+  line,
+  message: 'Remove this cast',
+  status,
+  recheckBeforeFix: true,
+});
+
+interface Harness {
+  deps: FixerDeps;
+  git: FakeGit;
+  prompts: string[];
+  dir: string;
+  verifyCalls: () => number;
+  run: (opts?: FixerOptions) => ReturnType<typeof runFixer>;
+  logText: () => string;
+  queue: () => QueueEntry[];
+}
+
+interface Script {
+  entries: QueueEntry[];
+  /** One edit per Tirion call; may also set stdout. */
+  edits?: ((git: FakeGit) => string | void)[];
+  verifies?: ExecResult[];
+  config?: Record<string, unknown>;
+  prepare?: (git: FakeGit, dir: string) => void;
+}
+
+function harness(script: Script): Harness {
+  const dir = mkdtempSync(join(tmpdir(), 'nj-fix-'));
+  const base = loadConfig({ TARGET_REPO_PATH: 'repo' });
+  const config = {
+    ...base,
+    stateDir: join(dir, 'state'),
+    runsDir: join(dir, 'runs'),
+    worktreesDir: join(dir, 'wt'),
+    stopFile: join(dir, 'STOP'),
+    ...script.config,
+  };
+  saveQueue(config.stateDir, script.entries);
+  for (const file of new Set(script.entries.map((e) => e.file))) {
+    const path = join(resolve(config.worktreesDir, unitSlug(file)), file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, Array.from({ length: 600 }, (_, i) => `line ${i + 1} ${MARKER}`).join('\n'));
+  }
+  const git = new FakeGit();
+  script.prepare?.(git, dir);
+  const prompts: string[] = [];
+  const edits = [...(script.edits ?? [])];
+  const verifies = [...(script.verifies ?? [])];
+  let verifyCount = 0;
+  const runLog = createRunLog(config.runsDir, 'run-test', () => new Date('2026-03-04T10:00:00Z'), 'fix');
+  const deps: FixerDeps = {
+    config,
+    runLog,
+    git,
+    now: () => new Date('2026-03-04T20:00:00Z'),
+    tirion: async (_wt, prompt): Promise<TirionResult> => {
+      prompts.push(prompt);
+      const stdout = edits.shift()?.(git) ?? 'ok';
+      return { exitCode: 0, stdout: `${stdout}\n$0.10`, stderr: '', timedOut: false, durationMs: 5 };
+    },
+    verify: async () => {
+      verifyCount++;
+      return verifies.shift() ?? ok;
+    },
+  };
+  return {
+    deps,
+    git,
+    prompts,
+    dir,
+    verifyCalls: () => verifyCount,
+    run: (opts) => runFixer(deps, opts),
+    logText: () => readFileSync(runLog.path, 'utf8'),
+    queue: () => loadQueue(config.stateDir),
+  };
+}
+
+/** A small valid change at `line` in `file`. */
+const edit =
+  (file: string, line: number) =>
+  (git: FakeGit): void => {
+    git.files = [file];
+    git.lines = [
+      { kind: 'removed', oldLine: line, text: 'a' },
+      { kind: 'added', oldLine: line, text: 'b' },
+    ];
+  };
+
+const failTest: ExecResult = { exitCode: 1, stdout: 'FAILED testFoo', stderr: '', timedOut: false };
+const statusOf = (h: Harness, key: string) => h.queue().find((e) => e.key === key)?.status;
+
+describe('fixer: happy path', () => {
+  it('fixes bottom-up, commits each issue, records state and cost', async () => {
+    const h = harness({
+      entries: [entry('k412', FILE, 412), entry('k386', FILE, 386)],
+      edits: [edit(FILE, 412), edit(FILE, 386)],
+    });
+    const s = await h.run();
+    expect(s).toMatchObject({ done: 2, refused: 0, alreadyResolved: 0 });
+    expect(h.git.commits).toEqual([
+      'fix(sonar): java:S1905 src/main/java/org/joda/time/Partial.java:412 [k412]',
+      'fix(sonar): java:S1905 src/main/java/org/joda/time/Partial.java:386 [k386]',
+    ]);
+    expect(h.queue().map((e) => [e.key, e.status, e.commit])).toEqual([
+      ['k412', 'done', 'sha1'],
+      ['k386', 'done', 'sha2'],
+    ]);
+    const state = loadFixerState(join(h.dir, 'state'), nightKey(new Date('2026-03-04T20:00:00Z')));
+    expect(state.units[FILE]?.lastCommit).toBe('sha2');
+    expect(state.costUsd).toBeCloseTo(0.2);
+    expect(h.git.calls.slice(0, 2)).toEqual(['verifyOrigin', 'fetch']);
+  });
+
+  it('commitMessage format', () => {
+    expect(commitMessage(entry('K', 'f.java', 7))).toBe('fix(sonar): java:S1905 f.java:7 [K]');
+  });
+
+  it('prompt carries the snippet, the log never does', async () => {
+    const h = harness({ entries: [entry('k', FILE, 412)], edits: [edit(FILE, 412)] });
+    await h.run();
+    expect(h.prompts[0]).toContain(MARKER);
+    expect(h.prompts[0]).toContain('409:');
+    expect(h.prompts[0]).toContain('415:');
+    expect(h.logText()).not.toContain(MARKER);
+  });
+});
+
+describe('fixer: outcomes', () => {
+  it('empty diff -> already-resolved, no mvn', async () => {
+    const h = harness({ entries: [entry('k', FILE, 412)], edits: [() => undefined] });
+    const s = await h.run();
+    expect(s.alreadyResolved).toBe(1);
+    expect(statusOf(h, 'k')).toBe('already-resolved');
+    expect(h.verifyCalls()).toBe(0);
+    expect(h.git.commits).toEqual([]);
+  });
+
+  it('NOT_PRESENT with an empty diff -> already-resolved', async () => {
+    const h = harness({ entries: [entry('k', FILE, 412)], edits: [() => 'NOT_PRESENT'] });
+    await h.run();
+    expect(h.queue()[0]).toMatchObject({ status: 'already-resolved', reason: 'NOT_PRESENT' });
+  });
+
+  it('NOT_PRESENT with a non-empty diff is a contradiction -> revert + refused', async () => {
+    const h = harness({
+      entries: [entry('k', FILE, 412)],
+      edits: [
+        (git) => {
+          edit(FILE, 412)(git);
+          return 'NOT_PRESENT';
+        },
+      ],
+    });
+    await h.run();
+    expect(h.queue()[0]?.status).toBe('refused');
+    expect(h.queue()[0]?.reason).toContain('NOT_PRESENT');
+    expect(h.git.calls).toContain('revert');
+    expect(h.verifyCalls()).toBe(0);
+  });
+
+  it('diff guard rejection -> revert + refused with the reason', async () => {
+    const h = harness({
+      entries: [entry('k', FILE, 412)],
+      edits: [
+        (git) => {
+          edit(FILE, 412)(git);
+          git.files = [FILE, OTHER];
+        },
+      ],
+    });
+    await h.run();
+    expect(h.queue()[0]?.status).toBe('refused');
+    expect(h.queue()[0]?.reason).toContain('other than the target');
+    expect(h.git.calls).toContain('revert');
+    expect(h.verifyCalls()).toBe(0);
+  });
+
+  it('tests fail once -> retry with the failing output, then commit', async () => {
+    const h = harness({
+      entries: [entry('k', FILE, 412)],
+      edits: [edit(FILE, 412), edit(FILE, 412)],
+      verifies: [failTest, ok],
+    });
+    const s = await h.run();
+    expect(s.done).toBe(1);
+    expect(h.prompts).toHaveLength(2);
+    expect(h.prompts[0]).not.toContain('FAILED testFoo');
+    expect(h.prompts[1]).toContain('FAILED testFoo');
+    expect(h.git.calls).toContain('revert');
+  });
+
+  it('tests fail twice -> revert + refused', async () => {
+    const h = harness({
+      entries: [entry('k', FILE, 412)],
+      edits: [edit(FILE, 412), edit(FILE, 412)],
+      verifies: [failTest, failTest],
+    });
+    const s = await h.run();
+    expect(s.refused).toBe(1);
+    expect(h.prompts).toHaveLength(2);
+    expect(h.queue()[0]).toMatchObject({ status: 'refused', reason: 'tests failed after retry' });
+    expect(h.git.commits).toEqual([]);
+  });
+});
+
+describe('fixer: skipping and limits', () => {
+  it('skips done, refused and already-resolved entries', async () => {
+    const h = harness({
+      entries: [entry('d', FILE, 500, 'done'), entry('r', FILE, 450, 'refused'), entry('a', FILE, 430, 'already-resolved'), entry('p', FILE, 412)],
+      edits: [edit(FILE, 412)],
+    });
+    await h.run();
+    expect(h.prompts).toHaveLength(1);
+    expect(h.git.commits).toHaveLength(1);
+  });
+
+  it('STOP file stops before any Tirion call', async () => {
+    const h = harness({ entries: [entry('k', FILE, 412)], edits: [edit(FILE, 412)] });
+    writeFileSync(h.deps.config.stopFile, '');
+    const s = await h.run();
+    expect(s.stoppedBy).toBe('stop-file');
+    expect(h.prompts).toHaveLength(0);
+    expect(h.logText()).toContain('"reason":"stop-file"');
+  });
+
+  it('STOP file created between issues stops cleanly', async () => {
+    const h = harness({
+      entries: [entry('a', FILE, 412), entry('b', FILE, 386)],
+      edits: [
+        (git) => {
+          edit(FILE, 412)(git);
+          writeFileSync(join(h.dir, 'STOP'), '');
+        },
+        edit(FILE, 386),
+      ],
+    });
+    const s = await h.run();
+    expect(s).toMatchObject({ done: 1, stoppedBy: 'stop-file' });
+    expect(statusOf(h, 'b')).toBe('pending');
+  });
+
+  it('stops when maxCostUsd is reached', async () => {
+    const h = harness({
+      entries: [entry('a', FILE, 412), entry('b', FILE, 386), entry('c', FILE, 300)],
+      edits: [edit(FILE, 412), edit(FILE, 386), edit(FILE, 300)],
+      config: { maxCostUsd: 0.15 },
+    });
+    const s = await h.run();
+    expect(s).toMatchObject({ done: 2, stoppedBy: 'max-cost' });
+    expect(statusOf(h, 'c')).toBe('pending');
+  });
+
+  it('maxPrsPerNight counts units', async () => {
+    const h = harness({
+      entries: [entry('a', FILE, 412), entry('b', OTHER, 300)],
+      edits: [edit(FILE, 412), edit(OTHER, 300)],
+      config: { maxPrsPerNight: 1 },
+    });
+    const s = await h.run();
+    expect(s).toMatchObject({ done: 1, stoppedBy: 'max-prs' });
+    expect(statusOf(h, 'b')).toBe('pending');
+  });
+
+  it('--limit caps issues attempted', async () => {
+    const h = harness({
+      entries: [entry('a', FILE, 412), entry('b', FILE, 386)],
+      edits: [edit(FILE, 412), edit(FILE, 386)],
+    });
+    const s = await h.run({ limit: 1 });
+    expect(s).toMatchObject({ done: 1, stoppedBy: 'limit' });
+  });
+
+  it('--file selects one unit', async () => {
+    const h = harness({
+      entries: [entry('a', FILE, 412), entry('b', OTHER, 300)],
+      edits: [edit(OTHER, 300)],
+    });
+    await h.run({ file: OTHER });
+    expect(statusOf(h, 'a')).toBe('pending');
+    expect(statusOf(h, 'b')).toBe('done');
+  });
+});
+
+describe('fixer: resume and idempotency', () => {
+  it('a fresh unit resets to the base ref', async () => {
+    const h = harness({ entries: [entry('k', FILE, 412)], edits: [edit(FILE, 412)] });
+    await h.run();
+    expect(h.git.calls).toContain('reset:origin/main');
+  });
+
+  it('resume resets a dirty worktree to the last recorded commit', async () => {
+    const h = harness({
+      entries: [entry('a', FILE, 412, 'done'), entry('b', FILE, 386)],
+      edits: [edit(FILE, 386)],
+      prepare: (git, dir) => {
+        git.headSha = 'c0';
+        writeFileSync(join(dir, 'unused'), '');
+      },
+    });
+    // record c0 as the unit's last commit, as a previous run would have
+    const stateDir = join(h.dir, 'state');
+    const night = nightKey(new Date('2026-03-04T20:00:00Z'));
+    writeFileSync(
+      join(stateDir, 'fixer.json'),
+      JSON.stringify({ night, costUsd: 0.1, startedUnits: [FILE], units: { [FILE]: { branch: 'janitor/x', lastCommit: 'c0' } } }),
+    );
+    const s = await h.run();
+    expect(h.git.calls).toContain('reset:c0');
+    expect(s.done).toBe(1);
+    expect(h.queue().find((e) => e.key === 'b')?.status).toBe('done');
+  });
+
+  it('adopts a commit made just before a crash instead of redoing it', async () => {
+    const h = harness({
+      entries: [entry('a', FILE, 412), entry('b', FILE, 386)],
+      edits: [edit(FILE, 386)],
+      prepare: (git) => {
+        git.headSha = 'c1';
+        git.message = 'fix(sonar): java:S1905 f:412 [a]';
+      },
+    });
+    const s = await h.run();
+    expect(h.queue().find((e) => e.key === 'a')).toMatchObject({ status: 'done', commit: 'c1' });
+    expect(h.git.calls).toContain('reset:c1');
+    expect(h.prompts).toHaveLength(1);
+    expect(s.done).toBe(2);
+  });
+
+  it('running twice does no extra work', async () => {
+    const h = harness({ entries: [entry('k', FILE, 412)], edits: [edit(FILE, 412)] });
+    await h.run();
+    const second = await h.run();
+    expect(second.done).toBe(0);
+    expect(h.prompts).toHaveLength(1);
+    expect(existsSync(h.deps.config.stopFile)).toBe(false);
+  });
+
+  it('cost resets on a new night', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nj-night-'));
+    writeFileSync(join(dir, 'fixer.json'), JSON.stringify({ night: '2026-03-03', costUsd: 9, startedUnits: ['x'], units: {} }));
+    const s = loadFixerState(dir, '2026-03-04');
+    expect(s).toMatchObject({ costUsd: 0, startedUnits: [] });
+  });
+});

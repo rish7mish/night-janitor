@@ -33,6 +33,10 @@ export interface QueueEntry {
    * TODO(fixer): implement the re-check; the Scout only sets this flag.
    */
   readonly recheckBeforeFix: true;
+  /** Why the Fixer set this status (refused / already-resolved). */
+  readonly reason?: string;
+  /** SHA of the Fixer's commit when status is done. */
+  readonly commit?: string;
 }
 
 /** One file = one work unit (one branch + one PR later); issues bottom-up (line descending). */
@@ -176,6 +180,25 @@ export function saveQueue(stateDir: string, entries: readonly QueueEntry[]): voi
   renameSync(`${path}.tmp`, path);
 }
 
+/** Atomically set an entry's status (and reason/commit) in state/queue.json. */
+export function updateEntry(
+  stateDir: string,
+  key: string,
+  patch: Pick<QueueEntry, 'status'> & Partial<Pick<QueueEntry, 'reason' | 'commit'>>,
+): void {
+  const next = loadQueue(stateDir).map((e) => (e.key === key ? { ...e, ...patch } : e));
+  saveQueue(stateDir, next);
+}
+
+/** NEVER decisions per rule, so the run log gets one summary line per rule instead of one per issue. */
+export function countNeverByRule(classified: readonly ClassifiedIssue[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const c of classified) {
+    if (c.decision.class === 'NEVER') counts[c.issue.rule] = (counts[c.issue.rule] ?? 0) + 1;
+  }
+  return counts;
+}
+
 export interface ScoutResult {
   readonly classified: readonly ClassifiedIssue[];
   readonly queue: readonly QueueEntry[];
@@ -192,7 +215,10 @@ export async function runScout(config: Config, deps: ScoutDeps): Promise<ScoutRe
   const issues = await deps.fetchIssues();
   deps.runLog.log({ step: 'scout', agent: 'scout', event: 'fetched', detail: { count: issues.length } });
   const classified = classifyAll(issues, config);
-  for (const c of classified) {
+  for (const [rule, count] of Object.entries(countNeverByRule(classified)).sort(([a], [b]) => (a < b ? -1 : 1))) {
+    deps.runLog.log({ step: 'scout', agent: 'scout', event: 'never_summary', detail: { rule, count } });
+  }
+  for (const c of classified.filter((x) => x.decision.class !== 'NEVER')) {
     deps.runLog.log({
       step: 'scout',
       agent: 'scout',

@@ -11,6 +11,7 @@
   },
   "scripts": {
     "scout": "tsx src/index.ts scout",
+    "fix": "tsx src/index.ts fix",
     "night": "tsx src/index.ts night",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"

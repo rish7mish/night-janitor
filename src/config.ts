@@ -22,6 +22,11 @@ export interface Config {
   readonly stopFile: string;
   readonly stateDir: string;
   readonly runsDir: string;
+  readonly worktreesDir: string;
+  readonly tirionBin: string;
+  readonly tirionModel: string;
+  readonly tirionTimeoutMs: number;
+  readonly mvnTimeoutMs: number;
 }
 
 export type Env = Readonly<Record<string, string | undefined>>;
@@ -72,5 +77,16 @@ export function loadConfig(env: Env = process.env): Config {
     stopFile: env['STOP_FILE'] ?? './STOP',
     stateDir: env['STATE_DIR'] ?? 'state',
     runsDir: env['RUNS_DIR'] ?? 'runs',
+    worktreesDir: env['WORKTREES_DIR'] ?? 'worktrees',
+    tirionBin: env['FIXER_TIRION_BIN'] ?? 'tirion',
+    tirionModel: env['FIXER_TIRION_MODEL'] ?? 'sonnet',
+    tirionTimeoutMs: positiveNumber(env['FIXER_TIRION_TIMEOUT_MS'], 180_000, 'FIXER_TIRION_TIMEOUT_MS'),
+    mvnTimeoutMs: positiveNumber(env['FIXER_MVN_TIMEOUT_MS'], 600_000, 'FIXER_MVN_TIMEOUT_MS'),
   });
+}
+
+/** Fail fast (like SONAR_TOKEN) when the Fixer has no target clone configured. */
+export function requireTargetRepo(config: Pick<Config, 'targetRepoPath'>): string {
+  if (config.targetRepoPath === '') throw new Error('TARGET_REPO_PATH is not set (put it in .env)');
+  return config.targetRepoPath;
 }

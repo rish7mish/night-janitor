@@ -1,7 +1,8 @@
 /**
  * Omega workflow wiring (pattern from cookbook 39, crash-safe checkpoints).
  * Omega re-runs the interrupted step on resume, so every step here is idempotent:
- * the Scout merges into state/queue.json by issue key; stubs only log.
+ * the Scout merges into state/queue.json by issue key; the Fixer resets its worktree before each unit;
+ * stubs only log.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -17,6 +18,8 @@ import {
   tool,
   toolStep,
 } from '@future-agi/omega-core';
+import { runFixer } from './agents/fixer.js';
+import type { FixerDeps } from './agents/fixer.js';
 import { runScout } from './agents/scout.js';
 import type { Config } from './config.js';
 import type { RunLog } from './lib/runlog.js';
@@ -26,6 +29,7 @@ export interface WorkflowDeps {
   readonly config: Config;
   readonly runLog: RunLog;
   readonly sonar: SonarClient;
+  readonly fixer: FixerDeps;
 }
 
 function stubTool(name: string, agent: string, runLog: RunLog) {
@@ -51,6 +55,23 @@ function scoutTool(deps: WorkflowDeps) {
         fetchIssues: () => deps.sonar.fetchAllOpenIssues(deps.config.sonarProject),
       });
       return { queued: result.queue.length, workUnits: result.units.length };
+    },
+  });
+}
+
+/**
+ * Fixer node. Durable per-issue checkpoints live in state/fixer.json and state/queue.json (atomic writes).
+ * If Omega re-runs this step after a kill, runFixer resumes at the first pending issue: prepareUnit
+ * resets the worktree to the last recorded commit, so the interrupted issue is simply redone.
+ */
+function fixerTool(deps: WorkflowDeps) {
+  return tool({
+    name: 'fixer',
+    description: 'Fix queued SAFE issues one file at a time, verify, commit locally',
+    inputSchema: { agent: 'string' },
+    execute: async () => {
+      const s = await runFixer(deps.fixer);
+      return { done: s.done, alreadyResolved: s.alreadyResolved, refused: s.refused, stoppedBy: s.stoppedBy ?? null };
     },
   });
 }
@@ -83,7 +104,7 @@ export async function runNight(deps: WorkflowDeps): Promise<string> {
 
   const tools = new ToolRegistry();
   tools.register(scoutTool(deps));
-  tools.register(stubTool('fixer', 'fixer', runLog));
+  tools.register(fixerTool(deps));
   tools.register(stubTool('verifier', 'verifier', runLog));
   tools.register(stubTool('reporter', 'reporter', runLog));
   const runtime = new OmegaRuntime({ tools, providers: new ProviderRegistry() });
