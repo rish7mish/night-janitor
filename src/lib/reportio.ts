@@ -10,7 +10,9 @@ export const REPORT_LOG_LABEL = 'night';
 
 export const issueTitle = (night: string): string => `Night Janitor morning report - ${night}`;
 
-export const reportPath = (runsDir: string, night: string): string => join(runsDir, `${night}-morning-report.md`);
+/** Official night: `<date>-morning-report.md`; any other label: `<date>-<label>-report.md`. */
+export const reportPath = (runsDir: string, night: string, label: string = REPORT_LOG_LABEL): string =>
+  join(runsDir, label === REPORT_LOG_LABEL ? `${night}-morning-report.md` : `${night}-${label}-report.md`);
 
 function nextDay(day: string): string {
   return new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
@@ -34,8 +36,8 @@ function readJsonl(path: string): RunLogEntry[] {
  * Events of one night from the "night"-labelled logs. A night runs noon to noon UTC, so it can span
  * `<D>-night.jsonl` and `<D+1>-night.jsonl`; only events whose own night key is D are kept.
  */
-export function readNightEvents(runsDir: string, night: string): RunLogEntry[] {
-  const events = [night, nextDay(night)].flatMap((day) => readJsonl(join(runsDir, `${day}-${REPORT_LOG_LABEL}.jsonl`)));
+export function readNightEvents(runsDir: string, night: string, label: string = REPORT_LOG_LABEL): RunLogEntry[] {
+  const events = [night, nextDay(night)].flatMap((day) => readJsonl(join(runsDir, `${day}-${label}.jsonl`)));
   return events.filter((e) => nightKey(new Date(e.ts)) === night);
 }
 

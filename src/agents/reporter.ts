@@ -8,7 +8,7 @@ import type { Config } from '../config.js';
 import { addCostToState } from '../lib/fixerstate.js';
 import type { FixerState } from '../lib/fixerstate.js';
 import type { IssueOps } from '../lib/github.js';
-import { issueTitle, publishIssue, readFixerStateFor, readNightEvents, reportPath, writeReport } from '../lib/reportio.js';
+import { REPORT_LOG_LABEL, issueTitle, publishIssue, readFixerStateFor, readNightEvents, reportPath, writeReport } from '../lib/reportio.js';
 import type { PublishedIssue } from '../lib/reportio.js';
 import type { RunLog, RunLogEntry } from '../lib/runlog.js';
 import { parseCost } from '../lib/tirion.js';
@@ -566,20 +566,22 @@ async function tirionIntro(deps: ReporterDeps, night: string, stats: NightStats)
 }
 
 /** Builds, writes and (optionally) publishes the morning report for one night. Never throws for a gh or Tirion failure. */
-export async function runReporter(deps: ReporterDeps, night: string): Promise<ReporterResult> {
+export async function runReporter(deps: ReporterDeps, night: string, label: string = REPORT_LOG_LABEL): Promise<ReporterResult> {
   const { config } = deps;
-  const report = computeReport(readNightEvents(config.runsDir, night), loadQueue(config.stateDir), readFixerStateFor(config.stateDir, night), night);
+  // Only the official "night" label may touch GitHub, whatever the caller passed in.
+  const issues = label === REPORT_LOG_LABEL ? deps.issues : undefined;
+  const report = computeReport(readNightEvents(config.runsDir, night, label), loadQueue(config.stateDir), readFixerStateFor(config.stateDir, night), night);
   const intro = await tirionIntro(deps, night, report.stats);
   if (intro.rejected !== undefined) emit(deps, 'intro_rejected', { reason: intro.rejected, usedTemplate: true });
   const markdown = renderReport(report, intro.text ?? plainIntro(report.stats));
-  const path = reportPath(config.runsDir, night);
+  const path = reportPath(config.runsDir, night, label);
   writeReport(path, markdown);
   emit(deps, 'report_written', { night, path, introSource: intro.text === undefined ? 'template' : 'tirion' });
   let issue: PublishedIssue | undefined;
   let issueError: string | undefined;
-  if (deps.issues !== undefined) {
+  if (issues !== undefined) {
     try {
-      issue = await publishIssue(deps.issues, night, path);
+      issue = await publishIssue(issues, night, path);
       emit(deps, `issue_${issue.action}`, { number: issue.number, url: issue.url });
     } catch (err) {
       issueError = err instanceof Error ? err.message : String(err);

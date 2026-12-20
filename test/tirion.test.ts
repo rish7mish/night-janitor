@@ -115,8 +115,10 @@ describe('parseNightArgs and parseReportArgs', () => {
     expect(() => parseNightArgs(['--bogus'])).toThrow();
   });
   it('report flags', () => {
-    expect(parseReportArgs([])).toEqual({ noIssue: false, noIntro: false });
-    expect(parseReportArgs(['--date', '2026-12-19', '--no-issue', '--no-intro'])).toEqual({ date: '2026-12-19', noIssue: true, noIntro: true });
+    expect(parseReportArgs([])).toEqual({ noIssue: false, noIntro: false, label: 'night' });
+    expect(parseReportArgs(['--date', '2026-12-19', '--no-issue', '--no-intro'])).toEqual({ date: '2026-12-19', noIssue: true, noIntro: true, label: 'night' });
+    expect(parseReportArgs(['--label', 'rehearsal'])).toEqual({ noIssue: true, noIntro: false, label: 'rehearsal' });
+    expect(() => parseReportArgs(['--label', '../x'])).toThrow(/--label/);
     expect(() => parseReportArgs(['--date', '19-12-2026'])).toThrow(/YYYY-MM-DD/);
     expect(() => parseReportArgs(['--date'])).toThrow();
   });

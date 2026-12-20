@@ -426,6 +426,25 @@ describe('runReporter: GitHub issue idempotency', () => {
   });
 });
 
+describe('rehearsal report', () => {
+  it('reads that label\'s logs, writes <date>-rehearsal-report.md and never touches GitHub, even with an issue client', async () => {
+    const s = reporterSetup();
+    const rehearsal = [
+      ev('2026-12-19T20:00:00.000Z', 'phase_start', { phase: 'main' }, wf),
+      ev('2026-12-19T20:01:00.000Z', 'issue_start', { rule: 'java:S1905', file: A, line: 1 }, { key: 'r1' }),
+      ev('2026-12-19T20:02:00.000Z', 'issue_outcome', { outcome: 'done' }, { key: 'r1' }),
+    ];
+    writeFileSync(join(s.config.runsDir, '2026-12-19-rehearsal.jsonl'), `${rehearsal.map((e) => JSON.stringify(e)).join('\n')}\n`);
+    const r = await runReporter(s.deps, NIGHT, 'rehearsal');
+    expect(r.path).toBe(join(s.config.runsDir, '2026-12-19-rehearsal-report.md'));
+    expect(existsSync(r.path)).toBe(true);
+    expect(r.report.stats).toMatchObject({ fixed: 1, startedAt: '2026-12-19 20:00 UTC' });
+    expect(r.issue).toBeUndefined();
+    expect(s.issues.calls).toEqual([]);
+    expect(existsSync(reportPath(s.config.runsDir, NIGHT))).toBe(false); // the official file is untouched
+  });
+});
+
 describe('gh issue commands', () => {
   function recorder(listOut = '[]') {
     const seen: string[][] = [];

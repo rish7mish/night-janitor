@@ -32,6 +32,8 @@ export interface ReportArgs {
   readonly date?: string;
   readonly noIssue: boolean;
   readonly noIntro: boolean;
+  /** Which run-log label to report on; anything but "night" never touches GitHub. */
+  readonly label: string;
 }
 
 /** Parse `--date <YYYY-MM-DD> [--no-issue] [--no-intro]`. */
@@ -39,9 +41,14 @@ export function parseReportArgs(argv: readonly string[]): ReportArgs {
   let date: string | undefined;
   let noIssue = false;
   let noIntro = false;
+  let label = 'night';
   for (let i = 0; i < argv.length; i++) {
     const value = argv[i + 1];
-    if (argv[i] === '--date' && value !== undefined) {
+    if (argv[i] === '--label' && value !== undefined) {
+      if (!LABEL_PATTERN.test(value)) throw new Error(`--label must be lowercase letters, digits and dashes, got "${value}"`);
+      label = value;
+      i++;
+    } else if (argv[i] === '--date' && value !== undefined) {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(`${value}T00:00:00Z`))) throw new Error(`--date must be YYYY-MM-DD, got "${value}"`);
       date = value;
       i++;
@@ -50,10 +57,10 @@ export function parseReportArgs(argv: readonly string[]): ReportArgs {
     } else if (argv[i] === '--no-intro') {
       noIntro = true;
     } else {
-      throw new Error(`unknown or incomplete argument "${argv[i] ?? ''}" (usage: report [--date YYYY-MM-DD] [--no-issue] [--no-intro])`);
+      throw new Error(`unknown or incomplete argument "${argv[i] ?? ''}" (usage: report [--date YYYY-MM-DD] [--label <name>] [--no-issue] [--no-intro])`);
     }
   }
-  return { ...(date === undefined ? {} : { date }), noIssue, noIntro };
+  return { ...(date === undefined ? {} : { date }), noIssue: noIssue || label !== 'night', noIntro, label };
 }
 
 /** Parse `--file <path> --limit <n>`. Throws on unknown flags or bad values. */

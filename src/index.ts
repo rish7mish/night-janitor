@@ -89,7 +89,7 @@ async function main(): Promise<void> {
   } else if (command === 'report') {
     const args = parseReportArgs(process.argv.slice(3));
     const deps = createReporterDeps(config, runLog, { intro: !args.noIntro, issue: !args.noIssue });
-    console.log(formatConsole(await runReporter(deps, args.date ?? nightKey(new Date()))));
+    console.log(formatConsole(await runReporter(deps, args.date ?? nightKey(new Date()), args.label)));
   } else {
     throw new Error('usage: index.ts <scout|fix|night [--label <name>]|report [--date YYYY-MM-DD] [--no-issue] [--no-intro]>');
   }
