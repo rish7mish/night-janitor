@@ -1,5 +1,6 @@
 import { CommandSubagentRunner, LocalSandbox, createShellSubagentProfile } from '@future-agi/omega-core';
 import type { Config, Env } from '../config.js';
+import { isReserveRule } from '../agents/diffguard.js';
 import { tirionEnv } from './proc.js';
 
 export interface TirionResult {
@@ -43,6 +44,11 @@ export interface PromptInput {
   readonly failure?: string | undefined;
 }
 
+const RESERVE_INSTRUCTIONS = [
+  'This is an intentionally empty block or method. Add exactly ONE short, specific comment inside it explaining why it is intentionally empty (what it is for, or why nothing is needed).',
+  'Change nothing else: do not modify, remove, re-indent or reformat any existing line, and add no code. Only add a // or /* */ comment on its own new line.',
+];
+
 export function buildPrompt(p: PromptInput): string {
   const parts = [
     'Fix exactly one SonarQube issue in this Java 8 project.',
@@ -52,7 +58,7 @@ export function buildPrompt(p: PromptInput): string {
     `Line: ${p.line}`,
     'Code around the line:',
     p.snippet,
-    'Fix exactly this issue and change nothing else. Do not reformat or re-indent; minimal diff.',
+    ...(isReserveRule(p.rule) ? RESERVE_INSTRUCTIONS : ['Fix exactly this issue and change nothing else. Do not reformat or re-indent; minimal diff.']),
     'Do not build, run tests, or commit.',
     'If the issue is not present in the snippet, change nothing and say NOT_PRESENT.',
   ];

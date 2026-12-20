@@ -10,7 +10,7 @@ export interface ResetResult {
   readonly unitsCleared: number;
 }
 
-const FILES = ['plan.json', 'plan-test.json', 'checkpoint.json', 'checkpoint-test.json'];
+const FILES = ['plan.json', 'plan-test.json', 'plan-reserve.json', 'checkpoint.json', 'checkpoint-test.json', 'checkpoint-reserve.json'];
 
 /**
  * Undo a failed or rehearsal run: every queue entry that is not done goes back to pending, unit verdicts

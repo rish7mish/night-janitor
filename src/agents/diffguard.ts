@@ -26,6 +26,10 @@ export interface GuardInput {
   readonly testFile?: boolean;
 }
 
+/** Rules of the reserve phase ("document empty blocks"): the only allowed change is an added comment. */
+export const RESERVE_RULES: readonly string[] = ['java:S108', 'java:S1186'];
+export const isReserveRule = (rule: string): boolean => RESERVE_RULES.includes(rule);
+
 export const WINDOW = 6;
 export const MAX_COUNTED_LINES = 10;
 export const MAX_COMMENT_RUN = 30;
@@ -111,7 +115,13 @@ export function checkDiff(input: GuardInput): GuardVerdict {
   const other = files.find((f) => f !== target);
   if (other !== undefined) return rejection(`changed a file other than the target: ${other}`);
   if (lines.length === 0) return rejection('target file changed but no line changes were found');
-  if (input.testFile === true) {
+  if (isReserveRule(rule)) {
+    // Comment-only: any removed line, and any added line that is not a comment, rejects (this also rules out code changes in test files).
+    const bad = lines.find((l) => l.kind !== 'added' || !isCommentLine(l.text));
+    if (bad !== undefined) {
+      return rejection(`reserve rule ${rule}: only added comment lines are allowed, but ${bad.kind === 'added' ? 'an added line is not a comment' : 'a line was removed or changed'} (line ${bad.oldLine})`);
+    }
+  } else if (input.testFile === true) {
     const hit = lines.find((l) => TEST_FORBIDDEN.test(l.text));
     if (hit !== undefined) {
       const token = TEST_FORBIDDEN.exec(hit.text)?.[0] ?? '?';

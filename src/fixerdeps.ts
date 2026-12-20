@@ -1,4 +1,5 @@
-import { buildTiers, requireTargetRepo } from './config.js';
+import { buildTiers, requireTargetRepo, reserveTiers } from './config.js';
+import { RESERVE_RULES } from './agents/diffguard.js';
 import type { Config } from './config.js';
 import { runFixer } from './agents/fixer.js';
 import type { FixerDeps } from './agents/fixer.js';
@@ -170,11 +171,19 @@ export function createNightDeps(config: Config, runLog: RunLog, label: string = 
     runLog,
     preflight: () => preflightMvn(config, fixer, runLog),
     async scoutAndPlan(phase) {
-      // The test phase runs the Scout again with the test tier switched on, whatever ENABLE_TEST_TIER says.
-      const scoutConfig = phase === 'test' ? { ...config, ruleTiers: buildTiers(true) } : config;
+      // The test phase scouts with the test tier switched on, whatever ENABLE_TEST_TIER says; the reserve phase
+      // scouts only the empty-block rules (S108, S1186). Its pass drops pending entries of other rules from the queue.
+      const tiers = phase === 'test' ? buildTiers(true) : phase === 'reserve' ? reserveTiers() : config.ruleTiers;
+      const scoutConfig = { ...config, ruleTiers: tiers };
       const result = await runScout(scoutConfig, { runLog, fetchIssues: () => sonar.fetchAllOpenIssues(config.sonarProject) });
       const state = loadFixerState(config.stateDir, nightKey(new Date()));
-      const plan = planUnits(loadQueue(config.stateDir), state.units, PHASE_PREFIX[phase]);
+      const plan = planUnits(
+        loadQueue(config.stateDir),
+        state.units,
+        PHASE_PREFIX[phase],
+        // Files that already have a settled PR are left alone: their branch is not pushed or verified again.
+        phase === 'reserve' ? { rules: RESERVE_RULES, skipSettled: true } : {},
+      );
       savePlan(config.stateDir, plan, phase);
       runLog.log({ step: 'scout', agent: 'scout', event: 'plan_saved', detail: { phase, units: plan.units.length } });
       return { queued: result.queue.length, units: plan.units.length };

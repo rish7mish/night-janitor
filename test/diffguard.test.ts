@@ -149,3 +149,26 @@ describe('diff guard: test files', () => {
     expect(guard([rm(100, '    assertEquals(1, x);')]).verdict).toBe('ok');
   });
 });
+
+describe('diff guard: reserve rules (comment-only)', () => {
+  const rg = (lines: ChangedLine[], rule = 'java:S1186', testFile = false) =>
+    checkDiff({ files: [T], lines, target: T, issueLine: 100, rule, testFile });
+
+  it('accepts only added comment lines', () => {
+    expect(rg([add(101, '        // intentionally empty: nothing to release')]).verdict).toBe('ok');
+    expect(rg([add(101, '        /* no-op by design */')], 'java:S108').verdict).toBe('ok');
+  });
+  it('rejects an added line of code, a removed line and a changed line', () => {
+    expect(rg([add(101, '        return;')])).toMatchObject({ verdict: 'reject' });
+    expect(rg([rm(100, 'void f() {}')])).toMatchObject({ verdict: 'reject' });
+    expect(rg([rm(100, 'void f() {}'), add(100, 'void f() { // empty')])).toMatchObject({ verdict: 'reject' });
+    expect(rg([add(101, '// ok'), add(102, '')])).toMatchObject({ verdict: 'reject' });
+  });
+  it('in test files a comment mentioning assert is fine, code is not', () => {
+    expect(rg([add(101, '// no assert needed here')], 'java:S1186', true).verdict).toBe('ok');
+    expect(rg([add(101, 'assertTrue(true);')], 'java:S1186', true).verdict).toBe('reject');
+  });
+  it('still enforces the +/-6 window', () => {
+    expect(rg([add(120, '// far away')]).verdict).toBe('reject');
+  });
+});

@@ -16,12 +16,12 @@ export interface Plan {
 }
 
 /** Night phases: the main tier first, then the test tier (own plan, checkpoint and Scout pass). */
-export type Phase = 'main' | 'test';
+export type Phase = 'main' | 'test' | 'reserve';
 
 /** Repo-relative prefix of the files a phase works on. */
-export const PHASE_PREFIX: Readonly<Record<Phase, string>> = { main: 'src/main/', test: 'src/test/' };
+export const PHASE_PREFIX: Readonly<Record<Phase, string>> = { main: 'src/main/', test: 'src/test/', reserve: 'src/' };
 
-const planPath = (stateDir: string, phase: Phase): string => join(stateDir, phase === 'main' ? 'plan.json' : 'plan-test.json');
+const planPath = (stateDir: string, phase: Phase): string => join(stateDir, phase === 'main' ? 'plan.json' : `plan-${phase}.json`);
 
 export function loadPlan(stateDir: string, phase: Phase = 'main'): Plan | undefined {
   const path = planPath(stateDir, phase);
@@ -45,10 +45,17 @@ function isSettled(units: Readonly<Record<string, UnitState>>, file: string): bo
  * Files with pending issues, or with done commits the Verifier has not settled; sorted for a stable graph.
  * Only files under `pathPrefix` count, so the test phase never plans main files and vice versa.
  */
-export function planUnits(queue: readonly QueueEntry[], units: Readonly<Record<string, UnitState>>, pathPrefix = ''): Plan {
+export function planUnits(
+  queue: readonly QueueEntry[],
+  units: Readonly<Record<string, UnitState>>,
+  pathPrefix = '',
+  filter: { readonly rules?: readonly string[]; readonly skipSettled?: boolean } = {},
+): Plan {
   const files = new Set<string>();
   for (const e of queue) {
     if (!e.file.startsWith(pathPrefix)) continue;
+    if (filter.rules !== undefined && !filter.rules.includes(e.rule)) continue;
+    if (filter.skipSettled === true && isSettled(units, e.file)) continue;
     if (e.status === 'pending' || (e.status === 'done' && !isSettled(units, e.file))) files.add(e.file);
   }
   const sorted = [...files].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));

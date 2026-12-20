@@ -204,6 +204,26 @@ describe('repeated events and follow-ups', () => {
   });
 });
 
+describe('reserve phase in the report', () => {
+  it('shows the reserve rules as their own phase in the per-rule table and the phase counts', () => {
+    const events = [
+      ev('2026-12-20T03:00:00.000Z', 'phase_start', { phase: 'reserve' }, wf),
+      ev('2026-12-20T03:01:00.000Z', 'issue_start', { rule: 'java:S1186', file: A, line: 3 }, { key: 'e1' }),
+      ev('2026-12-20T03:02:00.000Z', 'issue_outcome', { outcome: 'done' }, { key: 'e1' }),
+      ev('2026-12-20T03:03:00.000Z', 'issue_start', { rule: 'java:S108', file: T, line: 3 }, { key: 'e2' }),
+      ev('2026-12-20T03:04:00.000Z', 'issue_outcome', { outcome: 'refused', reason: 'only added comment lines' }, { key: 'e2' }),
+    ];
+    const r = computeReport(events, [], undefined, NIGHT);
+    expect(r.stats.byPhase.reserve).toEqual({ fixed: 1, refused: 1, alreadyResolved: 0, skipped: 0 });
+    expect(r.stats.byPhase.main.fixed).toBe(0);
+    expect(r.details.rules.map((x) => [x.rule, x.phase])).toEqual([['java:S108', 'reserve'], ['java:S1186', 'reserve']]);
+    const md = renderReport(r, 'x');
+    expect(md).toContain('Phase start: reserve');
+    expect(md).toContain('| java:S1186 | reserve | 1 | 0 | 0 | 0 |');
+    expect(md).toContain('0 / 0 / 1');
+  });
+});
+
 describe('renderReport', () => {
   const md = renderReport(report(), 'INTRO TEXT');
 

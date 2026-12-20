@@ -142,3 +142,22 @@ describe('parseDiffU0 empty', () => {
     expect(parseDiffU0('')).toEqual([]);
   });
 });
+
+describe('reserve prompt and tiers', () => {
+  it('asks for one specific explanatory comment and nothing else', () => {
+    const p = buildPrompt({ rule: 'java:S1186', message: 'Add a nested comment', file: 'src/main/A.java', line: 4, snippet: '4: void f() {' });
+    expect(p).toContain('intentionally empty');
+    expect(p).toContain('exactly ONE short, specific comment');
+    expect(p).not.toContain('minimal diff');
+    expect(p).toContain('NOT_PRESENT');
+  });
+  it('reserveTiers classify S108/S1186 SAFE in main and test; the default tiers say NEVER', async () => {
+    const { reserveTiers } = await import('../src/config.js');
+    const mk = (rule: string, path: string) => ({ key: rule + path, rule, component: `p:${path}`, message: 'm', line: 3 });
+    const issues = [mk('java:S108', 'src/main/A.java'), mk('java:S1186', 'src/test/B.java'), mk('java:S125', 'src/main/A.java')];
+    const on = classifyAll(issues, { ruleTiers: reserveTiers(), sonarProject: 'p' }, new Set()).map((c) => c.decision.class);
+    expect(on).toEqual(['SAFE', 'SAFE', 'NEVER']);
+    const off = classifyAll(issues, { ruleTiers: buildTiers(true), sonarProject: 'p' }, new Set()).map((c) => c.decision.class);
+    expect(off.slice(0, 2)).toEqual(['NEVER', 'NEVER']);
+  });
+});

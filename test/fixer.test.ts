@@ -654,6 +654,36 @@ describe('fixer: verify infrastructure errors', () => {
   });
 });
 
+describe('fixer: reserve phase (document empty blocks)', () => {
+  const reserve = (key: string, file: string, line: number): QueueEntry => ({ ...entry(key, file, line), rule: 'java:S1186' });
+  const comment = (file: string, line: number) => (git: FakeGit): void => {
+    git.files = [file];
+    git.lines = [{ kind: 'added', oldLine: line, text: '    // intentionally empty: nothing to clean up' }];
+  };
+
+  it('prompts for a comment and commits a comment-only diff', async () => {
+    const h = harness({ entries: [reserve('r', FILE, 412)], edits: [comment(FILE, 412)] });
+    expect((await h.run()).done).toBe(1);
+    expect(h.prompts[0]).toContain('intentionally empty');
+  });
+
+  it('rejects a changed or code line: revert + refused, mvn never runs', async () => {
+    const h = harness({ entries: [reserve('r', FILE, 412)], edits: [editText(FILE, 412, 'void f() {}', 'void f() { // x }')] });
+    const s = await h.run();
+    expect(s.refused).toBe(1);
+    expect(h.queue()[0]?.reason).toContain('only added comment lines');
+    expect(h.git.calls).toContain('revert');
+    expect(h.verifyCalls()).toBe(0);
+  });
+
+  it('test files keep the test-count guard', async () => {
+    const h = harness({ entries: [reserve('t', TFILE, 412)], edits: [comment(TFILE, 412)], counts: [100, 99] });
+    const s = await h.run();
+    expect(s.refused).toBe(1);
+    expect(h.queue()[0]?.reason).toContain('test count dropped');
+  });
+});
+
 describe('fixer: unknown cost', () => {
   it('leaves costUsd unset when Tirion printed no amount, and records it when it did', async () => {
     const unknown = harness({ entries: [entry('k', FILE, 412)], edits: [edit(FILE, 412)], noCost: true });

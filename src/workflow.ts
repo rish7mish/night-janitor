@@ -110,7 +110,7 @@ export function buildUnitsWorkflow(plan: Plan, phase: Phase = 'main') {
 }
 
 const ckptFile = (config: Config, phase: Phase): string =>
-  join(config.stateDir, phase === 'main' ? 'checkpoint.json' : 'checkpoint-test.json');
+  join(config.stateDir, phase === 'main' ? 'checkpoint.json' : `checkpoint-${phase}.json`);
 
 const nowOf = (deps: UnitsDeps): Date => (deps.now ?? (() => new Date()))();
 
@@ -291,14 +291,23 @@ async function runPhases(deps: NightDeps): Promise<string> {
       return 'infra_error';
     }
   }
-  const testResuming = existsSync(ckptFile(config, 'test')) && loadPlan(config.stateDir, 'test') !== undefined;
-  if (!testResuming) {
-    const status = await runPhase(deps, 'main');
-    if (status !== 'succeeded') return status;
-    const blocked = testPhaseBlocker(deps);
-    if (blocked !== undefined) return blocked;
+  // Resume at the last phase that has a checkpoint; later phases run after it, earlier ones are done.
+  const phases: readonly Phase[] = ['main', 'test', 'reserve'];
+  let start = 0;
+  for (const [i, p] of phases.entries()) {
+    if (existsSync(ckptFile(config, p)) && loadPlan(config.stateDir, p) !== undefined) start = i;
   }
-  return runPhase(deps, 'test');
+  let status = 'succeeded';
+  for (const [i, phase] of phases.entries()) {
+    if (i < start) continue;
+    if (i > start) {
+      const blocked = phaseBlocker(deps, phase);
+      if (blocked !== undefined) return blocked;
+    }
+    status = await runPhase(deps, phase);
+    if (status !== 'succeeded') return status;
+  }
+  return status;
 }
 
 /** Scout (unless resuming a checkpoint) and then run the units workflow of one phase. */
@@ -310,8 +319,8 @@ async function runPhase(deps: NightDeps, phase: Phase): Promise<string> {
   return runUnits(deps, phase);
 }
 
-/** Returns the night's final status when the test phase must not start (it could only skip every unit). */
-function testPhaseBlocker(deps: NightDeps): string | undefined {
+/** Returns the night's final status when a later phase must not start (it could only skip every unit). */
+function phaseBlocker(deps: NightDeps, phase: Phase): string | undefined {
   const { config, runLog } = deps;
   const now = nowOf(deps);
   const reason = stopReason(config, loadFixerState(config.stateDir, nightKey(now)), true);
@@ -326,11 +335,11 @@ function testPhaseBlocker(deps: NightDeps): string | undefined {
   }
   const deadline = windowDeadline(deps);
   if (now.getTime() >= deadline.getTime()) {
-    runLog.log({ step: 'night', agent: 'workflow', event: 'window_closed', detail: { phase: 'test', deadline: deadline.toISOString(), note: 'test phase not started' } });
+    runLog.log({ step: 'night', agent: 'workflow', event: 'window_closed', detail: { phase, deadline: deadline.toISOString(), note: `${phase} phase not started` } });
     return 'succeeded';
   }
   if (reason !== undefined) {
-    runLog.log({ step: 'night', agent: 'workflow', event: 'phase_skipped', detail: { phase: 'test', reason } });
+    runLog.log({ step: 'night', agent: 'workflow', event: 'phase_skipped', detail: { phase, reason } });
     return 'succeeded';
   }
   return undefined;

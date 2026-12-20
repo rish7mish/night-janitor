@@ -4,6 +4,7 @@
  * dropped unless every number in it appears in the stats JSON it was written from.
  */
 import { FORK_REPO } from '../config.js';
+import { isReserveRule } from './diffguard.js';
 import type { Config } from '../config.js';
 import { addCostToState } from '../lib/fixerstate.js';
 import type { FixerState } from '../lib/fixerstate.js';
@@ -16,9 +17,11 @@ import type { TirionResult } from '../lib/tirion.js';
 import { loadQueue } from './scout.js';
 import type { QueueEntry } from './scout.js';
 
-export type ReportPhase = 'main' | 'test';
+export type ReportPhase = 'main' | 'test' | 'reserve';
 
-export const phaseOfFile = (file: string): ReportPhase => (file.startsWith('src/test/') ? 'test' : 'main');
+/** The reserve phase is identified by its rules; main and test by the file's folder. */
+export const phaseOfFile = (file: string, rule = ''): ReportPhase =>
+  isReserveRule(rule) ? 'reserve' : file.startsWith('src/test/') ? 'test' : 'main';
 
 export interface Counts {
   fixed: number;
@@ -154,7 +157,7 @@ interface Tally {
 }
 
 function addRow(rows: Map<string, RuleRow>, rule: string, file: string, field: keyof Counts): void {
-  const phase = phaseOfFile(file);
+  const phase = phaseOfFile(file, rule);
   const key = `${rule}|${phase}`;
   const row = rows.get(key) ?? { rule, phase, ...zeroCounts() };
   row[field]++;
@@ -285,12 +288,12 @@ export function computeReport(
   const queueByKey = new Map(queue.map((q) => [q.key, q]));
   const rows = new Map<string, RuleRow>();
   const refusalReasons: string[] = [];
-  const byPhase: Record<ReportPhase, Counts> = { main: zeroCounts(), test: zeroCounts() };
+  const byPhase: Record<ReportPhase, Counts> = { main: zeroCounts(), test: zeroCounts(), reserve: zeroCounts() };
   const touchedFiles = new Set<string>([...verdicts.keys(), ...skippedUnits.keys()]);
   const total = zeroCounts();
   const bump = (rule: string, file: string, field: keyof Counts): void => {
     addRow(rows, rule, file, field);
-    byPhase[phaseOfFile(file)][field]++;
+    byPhase[phaseOfFile(file, rule)][field]++;
     total[field]++;
   };
 
@@ -484,7 +487,7 @@ export function renderReport(report: NightReport, intro: string): string {
     row('Already resolved', s.alreadyResolved),
     row('Skipped (still pending in the queue)', s.skipped),
     row('Fixed after SonarQube feedback', s.fixedAfterFeedback),
-    row('Fixed by phase (main / test)', `${s.byPhase.main.fixed} / ${s.byPhase.test.fixed}`),
+    row('Fixed by phase (main / test / reserve)', `${s.byPhase.main.fixed} / ${s.byPhase.test.fixed} / ${s.byPhase.reserve.fixed}`),
     row('PRs ready for review', s.prsReady),
     row('PRs that need you', s.prsNeedYou),
     row('Omega resumes / crashes', `${s.omegaResumes} / ${s.omegaCrashes}`),

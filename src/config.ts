@@ -1,4 +1,5 @@
 /** All tunables in one place: env overrides on top of defaults. */
+import { RESERVE_RULES } from './agents/diffguard.js';
 
 export const FORK_REPO = 'rish7mish/joda-time';
 
@@ -80,6 +81,14 @@ export function buildTiers(testTierEnabled: boolean): readonly RuleTier[] {
       pathPrefix: 'src/test/',
       enabled: testTierEnabled,
     },
+  ];
+}
+
+/** Reserve phase tiers: empty-block rules in main and test code. Enabled only for that phase's Scout pass. */
+export function reserveTiers(): readonly RuleTier[] {
+  return [
+    { name: 'reserve-main', rules: [...RESERVE_RULES], pathPrefix: 'src/main/', enabled: true },
+    { name: 'reserve-test', rules: [...RESERVE_RULES], pathPrefix: 'src/test/', enabled: true },
   ];
 }
 

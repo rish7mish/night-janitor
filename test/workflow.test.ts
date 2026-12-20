@@ -227,14 +227,19 @@ describe('night: main phase then test phase', () => {
   const evening = () => new Date(2026, 2, 4, 22, 0);
   const queue = [entry('a', A, 'pending'), entry('t', T, 'pending')];
 
-  function night(failFirstFixOn?: string, clock: Clock = { t: evening() }, onFix?: (file: string) => void) {
+  const R = 'src/main/java/R.java';
+
+  function night(failFirstFixOn?: string, clock: Clock = { t: evening() }, onFix?: (file: string) => void, withReserve = false) {
     const s = setup(failFirstFixOn, clock, onFix);
     const scouts: Phase[] = [];
     const deps: NightDeps = {
       ...s.deps,
       async scoutAndPlan(phase) {
         scouts.push(phase);
-        const plan = planUnits(queue, {}, PHASE_PREFIX[phase]);
+        const plan =
+          phase === 'reserve'
+            ? planUnits(withReserve ? [entry('x', R, 'pending')] : [], {})
+            : planUnits(queue, {}, PHASE_PREFIX[phase]);
         savePlan(s.config.stateDir, plan, phase);
         return { units: plan.units.length };
       },
@@ -245,9 +250,9 @@ describe('night: main phase then test phase', () => {
   it('runs the main units, scouts again for the test tier, then runs the test units', async () => {
     const s = night();
     expect(await runNight(s.deps)).toBe('succeeded');
-    expect(s.scouts).toEqual(['main', 'test']);
+    expect(s.scouts).toEqual(['main', 'test', 'reserve']);
     expect(s.calls).toEqual([`fix:${A}`, `verify:${A}`, `fix:${T}`, `verify:${T}`]);
-    expect(s.events().filter((e) => e.event === 'phase_start').map((e) => e.detail['phase'])).toEqual(['main', 'test']);
+    expect(s.events().filter((e) => e.event === 'phase_start').map((e) => e.detail['phase'])).toEqual(['main', 'test', 'reserve']);
     expect(loadPlan(s.config.stateDir, 'main')?.units.map((u) => u.file)).toEqual([A]);
     expect(existsSync(join(s.config.stateDir, 'plan-test.json'))).toBe(true);
     expect(loadPlan(s.config.stateDir, 'test')?.units.map((u) => u.file)).toEqual([T]);
@@ -262,7 +267,7 @@ describe('night: main phase then test phase', () => {
     s.calls.length = 0;
     expect(await runNight(s.deps)).toBe('succeeded');
     expect(s.calls).toEqual([`fix:${T}`, `verify:${T}`]);
-    expect(s.scouts).toEqual(['main', 'test']);
+    expect(s.scouts).toEqual(['main', 'test', 'reserve']);
     const resume = s.events().find((e) => e.event === 'omega_resume');
     expect(resume?.detail['phase']).toBe('test');
   });
@@ -278,6 +283,36 @@ describe('night: main phase then test phase', () => {
     const names = s.events().map((e) => e.event);
     expect(names).toContain('window_closed');
     expect(s.events().filter((e) => e.event === 'phase_start')).toHaveLength(1);
+  });
+
+  it('reserve phase: runs after the test phase while the window is open, with its own plan and checkpoint', async () => {
+    const s = night(undefined, undefined, undefined, true);
+    expect(await runNight(s.deps)).toBe('succeeded');
+    expect(s.calls).toEqual([`fix:${A}`, `verify:${A}`, `fix:${T}`, `verify:${T}`, `fix:${R}`, `verify:${R}`]);
+    expect(existsSync(join(s.config.stateDir, 'plan-reserve.json'))).toBe(true);
+    expect(existsSync(join(s.config.stateDir, 'checkpoint-reserve.json'))).toBe(false);
+    expect(s.events().filter((e) => e.event === 'phase_start').map((e) => e.detail['phase'])).toEqual(['main', 'test', 'reserve']);
+  });
+
+  it('reserve phase: a crash resumes in the reserve phase only', async () => {
+    const s = night(R, undefined, undefined, true);
+    expect(await runNight(s.deps)).not.toBe('succeeded');
+    expect(existsSync(join(s.config.stateDir, 'checkpoint-reserve.json'))).toBe(true);
+    s.calls.length = 0;
+    expect(await runNight(s.deps)).toBe('succeeded');
+    expect(s.calls).toEqual([`fix:${R}`, `verify:${R}`]);
+    expect(s.events().filter((e) => e.event === 'omega_resume').map((e) => e.detail['phase'])).toEqual(['reserve']);
+  });
+
+  it('reserve phase: not started once the window has closed during the test phase', async () => {
+    const clock: Clock = { t: evening() };
+    const s = night(undefined, clock, (file) => {
+      if (file === T) clock.t = new Date(2026, 2, 5, 6, 31);
+    }, true);
+    expect(await runNight(s.deps)).toBe('succeeded');
+    expect(s.scouts).toEqual(['main', 'test']);
+    expect(s.calls).not.toContain(`fix:${R}`);
+    expect(s.events().find((e) => e.event === 'window_closed')?.detail['phase']).toBe('reserve');
   });
 
   it('calls the Reporter once, after both phases, with the night key', async () => {
@@ -322,5 +357,14 @@ describe('night: main phase then test phase', () => {
     });
     expect(await runNight(s.deps)).toBe('stopped');
     expect(s.scouts).toEqual(['main']);
+  });
+});
+
+describe('reserve plan filter', () => {
+  it('plans only reserve rules and skips files whose unit is already settled', () => {
+    const e = (key: string, file: string, rule: string): QueueEntry => ({ ...entry(key, file, 'pending'), rule });
+    const q = [e('1', A, 'java:S108'), e('2', B, 'java:S1186'), e('3', 'src/test/java/X.java', 'java:S125')];
+    const units = { [B]: { branch: 'x', status: 'verified' as const } };
+    expect(planUnits(q, units, 'src/', { rules: ['java:S108', 'java:S1186'], skipSettled: true }).units.map((u) => u.file)).toEqual([A]);
   });
 });
