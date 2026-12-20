@@ -6,7 +6,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { loadEnvFile } from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -21,9 +21,19 @@ export const RESTART_WAIT_MS = 120_000;
 export const INFRA_RESTART_WAIT_MS = 600_000;
 export const EXIT_INTERRUPTED = 130;
 
+export interface ChildResult {
+  readonly code: number | null;
+  readonly durationMs: number;
+  /** The child logged a passing preflight before it ended. */
+  readonly preflightPassed: boolean;
+}
+
+/** A child that ended within this long, before a passing preflight, failed during setup. */
+export const SETUP_WINDOW_MS = 120_000;
+
 export interface SuperviseDeps {
-  /** Runs one `night` child to its end: its exit code, or null when it was killed by a signal. */
-  runChild(): Promise<number | null>;
+  /** Runs one `night` child to its end. `code` is null when it was killed by a signal. */
+  runChild(): Promise<ChildResult>;
   stopFileExists(): boolean;
   windowOpen(): boolean;
   log(event: string, detail: unknown): void;
@@ -36,12 +46,16 @@ export interface SuperviseDeps {
 export async function supervise(d: SuperviseDeps): Promise<number> {
   let restarts = 0;
   for (;;) {
-    const code = await d.runChild();
+    const child = await d.runChild();
+    const code = child.code;
     if (d.interrupted()) return EXIT_INTERRUPTED; // Ctrl+C: everything stops, no restart
     if (code === EXIT_OK) return EXIT_OK;
-    if (code === EXIT_FATAL) {
-      d.log('supervisor_giving_up', { exitCode: code, reason: 'fatal error, not retryable' });
-      return code;
+    // Windows reports a crash or kill as exit 1 or an odd code, so any non-zero exit restarts, except a fast
+    // setup failure (config, usage, missing binary): ended quickly and never got a passing preflight.
+    // Exit 4 (infra error, e.g. a failed preflight) is always worth the longer wait.
+    if (code !== EXIT_INFRA && child.durationMs < SETUP_WINDOW_MS && !child.preflightPassed) {
+      d.log('supervisor_giving_up', { exitCode: code, reason: 'setup failure: exited quickly before a passing preflight' });
+      return code ?? EXIT_FATAL;
     }
     const why = d.stopFileExists() ? 'STOP file present' : !d.windowOpen() ? 'window closed' : restarts >= MAX_RESTARTS ? `restart limit ${MAX_RESTARTS} reached` : undefined;
     if (why !== undefined) {
@@ -59,6 +73,21 @@ export async function supervise(d: SuperviseDeps): Promise<number> {
       return code ?? EXIT_FATAL;
     }
   }
+}
+
+/** Did the run log get a passing `preflight` event at or after `sinceMs`? */
+export function preflightPassedSince(logPath: string, sinceMs: number): boolean {
+  if (!existsSync(logPath)) return false;
+  for (const line of readFileSync(logPath, 'utf8').split('\n')) {
+    if (!line.includes('"event":"preflight"')) continue;
+    try {
+      const e = JSON.parse(line) as { ts: string; detail?: { ok?: boolean } };
+      if (e.detail?.ok === true && Date.parse(e.ts) >= sinceMs - 1000) return true;
+    } catch {
+      // torn line
+    }
+  }
+  return false;
 }
 
 async function main(): Promise<number> {
@@ -81,10 +110,13 @@ async function main(): Promise<number> {
   return supervise({
     runChild: () =>
       new Promise((done) => {
-        if (interrupted) return done(null);
+        const started = Date.now();
+        const finish = (code: number | null): void =>
+          done({ code, durationMs: Date.now() - started, preflightPassed: preflightPassedSince(runLog.path, started) });
+        if (interrupted) return finish(null);
         child = spawn(process.execPath, ['--import', 'tsx', indexPath, 'night', ...argv], { stdio: 'inherit', env: process.env, windowsHide: true });
-        child.on('error', () => done(null));
-        child.on('exit', (code) => done(code));
+        child.on('error', () => finish(null));
+        child.on('exit', (code) => finish(code));
       }),
     stopFileExists: () => existsSync(config.stopFile),
     windowOpen: () => {

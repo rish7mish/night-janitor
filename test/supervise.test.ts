@@ -6,7 +6,9 @@ import { cleanTarget, exitCodeForStatus, freeDiskGb } from '../src/lib/disk.js';
 import { INFRA_RESTART_WAIT_MS, MAX_RESTARTS, RESTART_WAIT_MS, supervise } from '../src/supervise.js';
 import type { SuperviseDeps } from '../src/supervise.js';
 
-function harness(codes: (number | null)[], o: { stop?: () => boolean; open?: () => boolean; interruptAfter?: number } = {}) {
+type Spec = number | null | { code: number | null; ms: number; pre: boolean };
+
+function harness(codes: Spec[], o: { stop?: () => boolean; open?: () => boolean; interruptAfter?: number } = {}) {
   const logs: { event: string; detail: Record<string, unknown> }[] = [];
   const sleeps: number[] = [];
   let runs = 0;
@@ -15,7 +17,9 @@ function harness(codes: (number | null)[], o: { stop?: () => boolean; open?: () 
     runChild: async () => {
       runs++;
       if (o.interruptAfter === runs) interrupted = true;
-      return codes.length === 0 ? 0 : (codes.shift() ?? null);
+      const next = codes.length === 0 ? 0 : (codes.shift() ?? null);
+      if (typeof next === 'object' && next !== null) return { code: next.code, durationMs: next.ms, preflightPassed: next.pre };
+      return { code: next, durationMs: 3_600_000, preflightPassed: true };
     },
     stopFileExists: o.stop ?? (() => false),
     windowOpen: o.open ?? (() => true),
@@ -55,8 +59,41 @@ describe('supervisor', () => {
     expect(h.logs.at(-1)).toMatchObject({ event: 'supervisor_giving_up' });
   });
 
-  it('no restart with a STOP file, a closed window, or a fatal exit 1', async () => {
-    for (const [codes, o] of [[[3], { stop: () => true }], [[3], { open: () => false }], [[1], {}]] as const) {
+  it('exit 1 after a passing preflight is a crash and restarts, logging the raw code', async () => {
+    const h = harness([1, 0]);
+    expect(await supervise(h.deps)).toBe(0);
+    expect(h.runs()).toBe(2);
+    expect(h.logs[0]).toMatchObject({ event: 'supervisor_restart', detail: { exitCode: 1, restart: 1, waitMs: RESTART_WAIT_MS } });
+  });
+
+  it('exit 1 at 10 s with no passing preflight is a setup failure: no restart', async () => {
+    const h = harness([{ code: 1, ms: 10_000, pre: false }, 0]);
+    expect(await supervise(h.deps)).toBe(1);
+    expect(h.runs()).toBe(1);
+    expect(h.logs.map((l) => l.event)).toEqual(['supervisor_giving_up']);
+  });
+
+  it('a quick exit is still a crash when the preflight had passed; a slow one without preflight restarts too', async () => {
+    const h = harness([{ code: 1, ms: 10_000, pre: true }, { code: 1, ms: 130_000, pre: false }, 0]);
+    expect(await supervise(h.deps)).toBe(0);
+    expect(h.runs()).toBe(3);
+  });
+
+  it('an odd code (4294967295) restarts with the 2 minute wait and the raw code logged', async () => {
+    const h = harness([4294967295, 0]);
+    expect(await supervise(h.deps)).toBe(0);
+    expect(h.sleeps).toEqual([RESTART_WAIT_MS]);
+    expect(h.logs[0]?.detail).toEqual({ exitCode: 4294967295, restart: 1, waitMs: RESTART_WAIT_MS });
+  });
+
+  it('exit 4 restarts with the 10 minute wait even when it came fast (a failed preflight)', async () => {
+    const h = harness([{ code: 4, ms: 5_000, pre: false }, 0]);
+    await supervise(h.deps);
+    expect(h.sleeps).toEqual([INFRA_RESTART_WAIT_MS]);
+  });
+
+  it('no restart with a STOP file or a closed window', async () => {
+    for (const [codes, o] of [[[3], { stop: () => true }], [[3], { open: () => false }]] as const) {
       const h = harness([...codes], o);
       await supervise(h.deps);
       expect(h.runs()).toBe(1);
