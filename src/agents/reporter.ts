@@ -73,6 +73,8 @@ export interface NightStats {
   readonly windowClosed: boolean;
   readonly timeouts: number;
   readonly stoppedEarly: boolean;
+  /** Issues fixed in follow-up rounds after SonarQube reported new issues on a PR. */
+  readonly fixedAfterFeedback: number;
   /** refused + PRs needing you + crashes + timeouts + skipped issues. */
   readonly problems: number;
   readonly topRefusals: readonly ReasonCount[];
@@ -86,6 +88,8 @@ export interface NightDetails {
   readonly omegaIncidents: readonly Incident[];
   readonly timeouts: readonly Incident[];
   readonly stops: readonly Incident[];
+  /** Units a stop (STOP file, caps) kept from starting; left pending for a later run. */
+  readonly unitsNotStarted: number;
   readonly skippedUnits: readonly { readonly file: string; readonly reason: string }[];
   readonly timeline: readonly Incident[];
   readonly costAttempts: number;
@@ -128,6 +132,20 @@ function groupReasons(reasons: readonly string[]): ReasonCount[] {
     .sort((a, b) => b.count - a.count || (a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : 0));
 }
 
+/** Repeated identical entries become one line at the first time; the last time and the count are appended. */
+function collapse(items: readonly Incident[]): Incident[] {
+  const groups = new Map<string, { first: Incident; last: string; count: number }>();
+  for (const i of items) {
+    const g = groups.get(i.text);
+    if (g === undefined) groups.set(i.text, { first: i, last: i.ts, count: 1 });
+    else {
+      g.count++;
+      g.last = i.ts;
+    }
+  }
+  return [...groups.values()].map((g) => (g.count === 1 ? g.first : { ts: g.first.ts, text: `${g.first.text} (x${g.count}, last at ${fmtSecond(g.last)})` }));
+}
+
 const zeroCounts = (): Counts => ({ fixed: 0, refused: 0, alreadyResolved: 0, skipped: 0 });
 
 interface Tally {
@@ -165,6 +183,8 @@ export function computeReport(
   const omega: Incident[] = [];
   const timeouts: Incident[] = [];
   const stops: Incident[] = [];
+  const notStarted = new Set<string>();
+  let followUpFixed = 0;
   const timeline: Incident[] = [];
   let costUsd = 0;
   let costAttempts = 0;
@@ -215,6 +235,7 @@ export function computeReport(
       case 'unit_skipped': {
         const file = str(d['file']);
         if (file !== undefined && !skippedUnits.has(file)) skippedUnits.set(file, str(d['reason']) ?? 'skipped');
+        if (file !== undefined && str(d['reason']) === 'stopped') notStarted.add(file);
         break;
       }
       case 'omega_resume':
@@ -231,6 +252,9 @@ export function computeReport(
         timeline.push({ ts: e.ts, text: `Omega crash (${what})` });
         break;
       }
+      case 'follow_up_result':
+        if (typeof d['fixed'] === 'number') followUpFixed += d['fixed'];
+        break;
       case 'omega_resume_refused':
         omega.push({ ts: e.ts, text: `Omega refused to resume, rebuilt a fresh graph: ${errText(d['reason'])}` });
         timeline.push({ ts: e.ts, text: 'Omega refused to resume; fell back to a fresh graph' });
@@ -244,8 +268,9 @@ export function computeReport(
         break;
       case 'stopped': {
         const reason = typeof e.detail === 'string' ? e.detail : (str(d['reason']) ?? 'unknown reason');
-        stops.push({ ts: e.ts, text: `Stopped early: ${reason}` });
-        timeline.push({ ts: e.ts, text: `Stopped (${reason})` });
+        const byFile = /stop[ -]file/i.test(reason);
+        stops.push({ ts: e.ts, text: byFile ? 'Stopped by STOP file' : `Stopped early: ${reason}` });
+        timeline.push({ ts: e.ts, text: byFile ? 'Stopped by STOP file' : `Stopped (${reason})` });
         break;
       }
       case 'window_closed':
@@ -318,6 +343,7 @@ export function computeReport(
     windowClosed,
     timeouts: timeouts.length,
     stoppedEarly: stops.length > 0,
+    fixedAfterFeedback: followUpFixed,
     problems: total.refused + needYou + crashes + timeouts.length + total.skipped,
     topRefusals: refusals.slice(0, 5),
   };
@@ -326,10 +352,11 @@ export function computeReport(
     prs,
     refusals,
     omegaIncidents: omega,
-    timeouts,
-    stops,
+    timeouts: collapse(timeouts),
+    stops: collapse(stops),
+    unitsNotStarted: notStarted.size,
     skippedUnits: [...skippedUnits.entries()].map(([file, reason]) => ({ file, reason })),
-    timeline: timeline.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0)),
+    timeline: collapse(timeline.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0))),
     costAttempts,
     ...(state === undefined ? {} : { counterUsd: Number(state.costUsd.toFixed(2)) }),
   };
@@ -456,6 +483,7 @@ export function renderReport(report: NightReport, intro: string): string {
     row('Issues refused', s.refused),
     row('Already resolved', s.alreadyResolved),
     row('Skipped (still pending in the queue)', s.skipped),
+    row('Fixed after SonarQube feedback', s.fixedAfterFeedback),
     row('Fixed by phase (main / test)', `${s.byPhase.main.fixed} / ${s.byPhase.test.fixed}`),
     row('PRs ready for review', s.prsReady),
     row('PRs that need you', s.prsNeedYou),
@@ -488,7 +516,7 @@ export function renderReport(report: NightReport, intro: string): string {
     ...list(d.timeouts.map((i) => `- ${fmtSecond(i.ts)}: ${i.text}`), 'None.'),
     '',
     `### Stopped early or skipped (${d.stops.length + d.skippedUnits.length})`,
-    ...list([...d.stops.map((i) => `- ${fmtSecond(i.ts)}: ${i.text}`), ...d.skippedUnits.map((u) => `- unit \`${u.file}\` not worked on: ${u.reason}`)], 'None.'),
+    ...list([...d.stops.map((i, n) => `- ${i.text} at ${fmtSecond(i.ts)}${n === 0 && d.unitsNotStarted > 0 ? `, ${d.unitsNotStarted} units not started` : ''}`), ...d.skippedUnits.map((u) => `- unit \`${u.file}\` not worked on: ${u.reason}`)], 'None.'),
     '',
     '## Per-rule table',
     '',

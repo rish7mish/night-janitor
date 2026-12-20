@@ -3,7 +3,7 @@ import type { Config } from './config.js';
 import { runFixer } from './agents/fixer.js';
 import type { FixerDeps } from './agents/fixer.js';
 import { runScout } from './agents/scout.js';
-import { loadQueue } from './agents/scout.js';
+import { buildQueue, loadQueue, mergeQueue, saveQueue } from './agents/scout.js';
 import { verifyUnit } from './agents/verifier.js';
 import type { SonarPrApi, VerifierDeps } from './agents/verifier.js';
 import { loadFixerState, nightKey } from './lib/fixerstate.js';
@@ -155,7 +155,16 @@ async function preflightMvn(config: Config, fixer: FixerDeps, runLog: RunLog): P
 export function createNightDeps(config: Config, runLog: RunLog, label: string = REPORT_LOG_LABEL): NightDeps {
   const sonar = requireSonar(config);
   const fixer = createFixerDeps(config, runLog);
-  const verifier = createVerifierDeps(config, runLog, sonar);
+  const verifier: VerifierDeps = {
+    ...createVerifierDeps(config, runLog, sonar),
+    // Sonar feedback: queue the PR's new issues as pending entries and let the Fixer work them on the unit's branch.
+    async followUp(file, issues) {
+      const fresh = buildQueue(issues.map((issue) => ({ issue, file, decision: { class: 'SAFE' as const, reason: 'follow-up on SonarQube PR feedback' } })));
+      saveQueue(config.stateDir, mergeQueue(loadQueue(config.stateDir), fresh));
+      const s = await runFixer(fixer, { file });
+      return { fixed: s.done, refused: s.refused };
+    },
+  };
   return {
     config,
     runLog,

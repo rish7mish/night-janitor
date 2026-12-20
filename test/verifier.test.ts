@@ -13,7 +13,7 @@ import { createGh } from '../src/lib/github.js';
 import type { Exec } from '../src/lib/proc.js';
 import { mvnTestCommand } from '../src/lib/proc.js';
 import { createRunLog } from '../src/lib/runlog.js';
-import type { SonarPr } from '../src/lib/sonar.js';
+import type { SonarIssue, SonarPr } from '../src/lib/sonar.js';
 
 const FILE = 'src/main/java/org/joda/time/Partial.java';
 const BOT = loadConfig({}).gitEmail;
@@ -38,6 +38,11 @@ interface Opts {
   gate?: string;
   issues?: number;
   timeoutMs?: number;
+  followUp?: VerifierDeps['followUp'];
+  /** Successive answers of newIssues; the last repeats. */
+  issueSeq?: SonarIssue[][];
+  /** Successive answers of branchSha; the last repeats. */
+  shas?: string[];
 }
 
 function setup(o: Opts = {}) {
@@ -45,12 +50,14 @@ function setup(o: Opts = {}) {
   const config = { ...loadConfig({}), stateDir: join(dir, 'state'), runsDir: join(dir, 'runs'), verifyPollMs: 1000, verifyTimeoutMs: o.timeoutMs ?? 5000 };
   saveQueue(config.stateDir, o.entries ?? [done('k1', 400), done('k2', 300)]);
   const calls: string[] = [];
+  const shas = [...(o.shas ?? [SHA])];
+  const issueSeq = o.issueSeq === undefined ? undefined : [...o.issueSeq];
   let t = T0;
   const lists = [...(o.lists ?? [[analysed(SHA)]])];
   const git = { verifyOrigin: async () => void calls.push('verifyOrigin'), fetchOrigin: async () => void calls.push('fetch') } as unknown as GitOps;
   const push: PushOps = {
     branchAuthors: async () => o.authors ?? [BOT],
-    branchSha: async () => SHA,
+    branchSha: async () => (shas.length > 1 ? (shas.shift() ?? SHA) : (shas[0] ?? SHA)),
     remoteSha: async () => o.remote,
     push: async (b) => void calls.push(`push:${b}`),
   };
@@ -70,10 +77,10 @@ function setup(o: Opts = {}) {
       return lists.length > 1 ? (lists.shift() ?? []) : (lists[0] ?? []);
     },
     gateStatus: async () => (calls.push('gate'), o.gate ?? 'OK'),
-    newIssues: async () => Array.from({ length: o.issues ?? 0 }, (_, i) => ({ key: `n${i}`, rule: 'r', component: 'c', message: 'm' })),
+    newIssues: async () => (issueSeq !== undefined ? (issueSeq.length > 1 ? (issueSeq.shift() ?? []) : (issueSeq[0] ?? [])) : Array.from({ length: o.issues ?? 0 }, (_, i) => ({ key: `n${i}`, rule: 'r', component: 'c', message: 'm' }))),
   };
   const runLog = createRunLog(config.runsDir, 'r', () => new Date(t), 'fix');
-  const deps: VerifierDeps = { config, runLog, git, push, gh, sonar, sleep: async (ms) => void (t += ms), now: () => t };
+  const deps: VerifierDeps = { config, runLog, git, push, gh, sonar, sleep: async (ms) => void (t += ms), now: () => t, ...(o.followUp === undefined ? {} : { followUp: o.followUp }) };
   const events = () => readFileSync(runLog.path, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { event: string; detail: Record<string, unknown> });
   return { deps, calls, events, config };
 }
@@ -179,6 +186,84 @@ describe('stale gate guard', () => {
     expect(analysisFreshness(noSha('2026-03-04T10:00:01+0000'), SHA, T0)).toEqual({ kind: 'ready', evidence: 'analysis-date' });
     expect(analysisFreshness(analysed(SHA), SHA, T0)).toEqual({ kind: 'ready', evidence: 'commit-sha' });
     expect(analysisFreshness(undefined, SHA, T0).kind).toBe('pending');
+  });
+});
+
+describe('verifier: follow-up on SonarQube feedback', () => {
+  const SHA2 = 'c'.repeat(40);
+  const SHA3 = 'd'.repeat(40);
+  const project = loadConfig({}).sonarProject;
+  const issue = (rule: string, line: number, file = FILE): SonarIssue => ({ key: `${rule}-${line}`, rule, component: `${project}:${file}`, line, message: 'm' });
+  const names = (s: ReturnType<typeof setup>) => s.events().map((e) => e.event);
+  const pushes = (s: ReturnType<typeof setup>) => s.calls.filter((c) => c.startsWith('push:'));
+
+  it('PR #6 case: the S125 remainder at line 299 is fixed in round 1, pushed, re-analysed and the unit is ready', async () => {
+    const seen: string[][] = [];
+    const s = setup({
+      issueSeq: [[issue('java:S125', 299)], []],
+      shas: [SHA, SHA2],
+      lists: [[analysed(SHA)], [analysed(SHA2)]],
+      followUp: async (_f, issues) => (seen.push(issues.map((i) => `${i.rule}@${i.line}`)), { fixed: 1, refused: 0 }),
+    });
+    expect(await verifyUnit(s.deps, FILE)).toEqual({ status: 'verified', pr: 7 });
+    expect(seen).toEqual([['java:S125@299']]);
+    expect(pushes(s)).toHaveLength(2);
+    expect(s.calls).toContain('ready:7');
+    expect(names(s)).toEqual(expect.arrayContaining(['follow_up_start', 'follow_up_round', 'follow_up_result']));
+    const result = s.events().find((e) => e.event === 'follow_up_result');
+    expect(result?.detail).toMatchObject({ outcome: 'clean', rounds: 1, fixed: 1 });
+    // the second analysis had to be of the new commit: two polls of the list, in order
+    expect(s.events().filter((e) => e.event === 'sonar_wait').map((e) => e.detail['state'])).toEqual(['ready', 'ready']);
+  });
+
+  it('stops after 2 rounds and lists the remaining issues', async () => {
+    let calls = 0;
+    const s = setup({
+      issueSeq: [[issue('java:S125', 299)]],
+      shas: [SHA, SHA2, SHA3],
+      lists: [[analysed(SHA)], [analysed(SHA2)], [analysed(SHA3)]],
+      followUp: async () => (calls++, { fixed: 1, refused: 0 }),
+    });
+    const out = await verifyUnit(s.deps, FILE);
+    expect(calls).toBe(2);
+    expect(out.status).toBe('needs-you');
+    expect(out.reason).toContain('after 2 follow-up round(s)');
+    expect(out.reason).toContain('S125@299');
+    expect(s.events().filter((e) => e.event === 'follow_up_round')).toHaveLength(2);
+    expect(s.events().find((e) => e.event === 'follow_up_result')?.detail).toMatchObject({ outcome: 'round-limit', rounds: 2 });
+    expect(s.calls.some((c) => c.startsWith('ready'))).toBe(false);
+  });
+
+  it('an issue whose rule is in no tier (or in another file) is needs-you immediately, no follow-up', async () => {
+    for (const bad of [issue('java:S999', 12), issue('java:S125', 5, 'src/main/java/Other.java'), issue('java:S125', 5, 'src/test/java/TestX.java')]) {
+      let called = false;
+      const s = setup({ issueSeq: [[bad]], followUp: async () => ((called = true), { fixed: 1, refused: 0 }) });
+      const out = await verifyUnit(s.deps, FILE);
+      expect(called).toBe(false);
+      expect(out.status).toBe('needs-you');
+      expect(out.reason).toContain(`${bad.rule.replace('java:', '')}@${bad.line}`);
+      expect(out.reason).toContain('not fixable');
+      expect(names(s)).not.toContain('follow_up_round');
+    }
+  });
+
+  it('a follow-up that fixes nothing ends as needs-you without pushing again', async () => {
+    const s = setup({ issueSeq: [[issue('java:S125', 299)]], followUp: async () => ({ fixed: 0, refused: 1 }) });
+    const out = await verifyUnit(s.deps, FILE);
+    expect(out.status).toBe('needs-you');
+    expect(out.reason).toContain('fixed nothing');
+    expect(pushes(s)).toHaveLength(1);
+  });
+
+  it('the unit verdict and PR number survive the follow-up state reload', async () => {
+    const s = setup({
+      issueSeq: [[issue('java:S125', 299)], []],
+      shas: [SHA, SHA2],
+      lists: [[analysed(SHA)], [analysed(SHA2)]],
+      followUp: async () => ({ fixed: 1, refused: 0 }),
+    });
+    await verifyUnit(s.deps, FILE);
+    expect(loadFixerState(s.config.stateDir, nightKey(new Date(T0))).units[FILE]).toMatchObject({ status: 'verified', prNumber: 7, pushedSha: SHA2 });
   });
 });
 

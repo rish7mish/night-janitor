@@ -1,5 +1,5 @@
-import { assertForkOnly } from '../config.js';
-import type { Config } from '../config.js';
+import { assertForkOnly, buildTiers } from '../config.js';
+import type { Config, RuleTier } from '../config.js';
 import { loadFixerState, nightKey, saveFixerState } from '../lib/fixerstate.js';
 import type { FixerState, UnitState, UnitStatus } from '../lib/fixerstate.js';
 import { unitSlug } from '../lib/git.js';
@@ -7,7 +7,7 @@ import type { GitOps, PushOps } from '../lib/git.js';
 import type { GhOps, PrRef } from '../lib/github.js';
 import type { RunLog } from '../lib/runlog.js';
 import type { SonarIssue, SonarPr } from '../lib/sonar.js';
-import { loadQueue } from './scout.js';
+import { classify, loadQueue, toRelativePath } from './scout.js';
 import type { QueueEntry } from './scout.js';
 
 /** The Sonar calls the Verifier makes, bound to one project. */
@@ -27,6 +27,11 @@ export interface VerifierDeps {
   readonly sleep: (ms: number) => Promise<void>;
   /** Epoch milliseconds. */
   readonly now: () => number;
+  /**
+   * Fixes new SonarQube issues of this unit on the same branch (same guards, mvn verify and identity as the Fixer).
+   * Absent = no follow-up: new issues leave the unit as needs-you.
+   */
+  readonly followUp?: (file: string, issues: readonly SonarIssue[]) => Promise<{ readonly fixed: number; readonly refused: number }>;
 }
 
 export interface VerifyOutcome {
@@ -140,32 +145,99 @@ async function postVerdict(deps: VerifierDeps, state: FixerState, unit: UnitStat
   saveFixerState(deps.config.stateDir, state);
 }
 
+/** Follow-up rounds per unit after SonarQube reports new issues on the PR. */
+export const MAX_FOLLOW_UP_ROUNDS = 2;
+
+const describeIssue = (i: SonarIssue): string => `${i.rule.replace('java:', '')}@${i.line ?? '?'}`;
+
+/** Tiers a follow-up may fix in: the test tier counts as enabled for test files, as in the night's test phase. */
+function followUpTiers(file: string, config: Config): readonly RuleTier[] {
+  return file.startsWith('src/test/') ? buildTiers(true) : config.ruleTiers;
+}
+
+/** A new issue the Janitor may fix itself: this unit's file, a rule in an enabled tier, with a line. */
+function isFollowUpEligible(issue: SonarIssue, file: string, config: Config): boolean {
+  if (toRelativePath(issue.component, config.sonarProject) !== file) return false;
+  return classify(issue, file, { ruleTiers: followUpTiers(file, config) }, new Set()).class === 'SAFE';
+}
+
+/** The Fixer works on the same branch through its own copy of fixer.json; take its changes before saving ours. */
+function reloadState(deps: VerifierDeps, state: FixerState, file: string): UnitState {
+  const fresh = loadFixerState(deps.config.stateDir, nightKey(new Date(deps.now())));
+  for (const k of Object.keys(state)) delete (state as unknown as Record<string, unknown>)[k];
+  Object.assign(state, fresh);
+  return (state.units[file] ??= { branch: `janitor/${unitSlug(file)}` });
+}
+
 async function judge(
   deps: VerifierDeps,
   state: FixerState,
-  unit: UnitState,
+  firstUnit: UnitState,
   file: string,
   pr: PrRef,
-  sha: string,
-  pushedAtMs: number,
+  firstSha: string,
+  firstPushedAtMs: number,
 ): Promise<VerifyOutcome> {
-  const waited = await waitForAnalysis(deps, file, pr.number, sha, pushedAtMs);
-  if (!waited.ready) {
-    const reason = `SonarQube analysis of this commit did not finish within ${Math.round(deps.config.verifyTimeoutMs / 60_000)} min`;
-    await postVerdict(deps, state, unit, pr.number, `Left as draft: ${reason}.`);
-    return { status: 'needs-you', reason, pr: pr.number };
+  let unit = firstUnit;
+  let sha = firstSha;
+  let pushedAtMs = firstPushedAtMs;
+  let rounds = 0;
+  let fixed = 0;
+  const branch = `janitor/${unitSlug(file)}`;
+  const followUpResult = (outcome: string, remaining: readonly SonarIssue[]): void => {
+    if (deps.followUp !== undefined && (rounds > 0 || remaining.length > 0)) {
+      log(deps, 'follow_up_result', { file, pr: pr.number, outcome, rounds, fixed, remaining: remaining.map(describeIssue) });
+    }
+  };
+  for (;;) {
+    const waited = await waitForAnalysis(deps, file, pr.number, sha, pushedAtMs);
+    if (!waited.ready) {
+      const reason = `SonarQube analysis of this commit did not finish within ${Math.round(deps.config.verifyTimeoutMs / 60_000)} min`;
+      followUpResult('analysis-timeout', []);
+      await postVerdict(deps, state, unit, pr.number, `Left as draft: ${reason}.`);
+      return { status: 'needs-you', reason, pr: pr.number };
+    }
+    const gate = await deps.sonar.gateStatus(pr.number);
+    const issues = await deps.sonar.newIssues(pr.number);
+    log(deps, 'gate_result', { file, pr: pr.number, gate, newIssues: issues.length, evidence: waited.evidence });
+    if (gate === 'OK' && issues.length === 0) {
+      followUpResult('clean', []);
+      await deps.gh.markReady(pr.number);
+      await postVerdict(deps, state, unit, pr.number, VERIFIED_COMMENT);
+      return { status: 'verified', pr: pr.number };
+    }
+    const base = `quality gate ${gate}, ${issues.length} new issue(s)`;
+    let stop: string | undefined;
+    if (deps.followUp === undefined || issues.length === 0) stop = 'none';
+    else if (issues.some((i) => !isFollowUpEligible(i, file, deps.config))) stop = 'not-in-tier';
+    else if (rounds >= MAX_FOLLOW_UP_ROUNDS) stop = 'round-limit';
+    if (stop !== undefined) {
+      const listing = deps.followUp === undefined || issues.length === 0 ? '' : `; remaining: ${issues.map(describeIssue).join(', ')}`;
+      const note = stop === 'not-in-tier' ? ' (not fixable by the Janitor)' : stop === 'round-limit' ? ` (after ${rounds} follow-up round(s))` : rounds > 0 ? ` (after ${rounds} follow-up round(s))` : '';
+      const reason = `${base}${note}${listing}`;
+      followUpResult(stop, issues);
+      await postVerdict(deps, state, unit, pr.number, `Left as draft: ${reason}.`);
+      return { status: 'needs-you', reason, pr: pr.number };
+    }
+    rounds++;
+    if (rounds === 1) log(deps, 'follow_up_start', { file, pr: pr.number, issues: issues.map(describeIssue) });
+    log(deps, 'follow_up_round', { file, pr: pr.number, round: rounds, issues: issues.map(describeIssue) });
+    const result = await (deps.followUp as NonNullable<VerifierDeps['followUp']>)(file, issues);
+    unit = reloadState(deps, state, file);
+    fixed += result.fixed;
+    if (result.fixed === 0) {
+      const reason = `${base} (follow-up fixed nothing); remaining: ${issues.map(describeIssue).join(', ')}`;
+      followUpResult('no-fix', issues);
+      await postVerdict(deps, state, unit, pr.number, `Left as draft: ${reason}.`);
+      return { status: 'needs-you', reason, pr: pr.number };
+    }
+    // New commits: push them and wait for an analysis of exactly this commit (same stale-SHA guard).
+    await assertSafeToPush(deps, branch);
+    ({ sha, pushedAtMs } = await pushBranch(deps, unit, branch));
+    unit.pushedSha = sha;
+    unit.pushedAt = new Date(pushedAtMs).toISOString();
+    saveFixerState(deps.config.stateDir, state);
   }
-  const gate = await deps.sonar.gateStatus(pr.number);
-  const issues = await deps.sonar.newIssues(pr.number);
-  log(deps, 'gate_result', { file, pr: pr.number, gate, newIssues: issues.length, evidence: waited.evidence });
-  if (gate === 'OK' && issues.length === 0) {
-    await deps.gh.markReady(pr.number);
-    await postVerdict(deps, state, unit, pr.number, VERIFIED_COMMENT);
-    return { status: 'verified', pr: pr.number };
-  }
-  const reason = `quality gate ${gate}, ${issues.length} new issue(s)`;
-  await postVerdict(deps, state, unit, pr.number, `Left as draft: ${reason}.`);
-  return { status: 'needs-you', reason, pr: pr.number };
 }
 
 async function runVerification(deps: VerifierDeps, state: FixerState, file: string, done: readonly QueueEntry[]): Promise<VerifyOutcome> {
@@ -199,9 +271,11 @@ export async function verifyUnit(deps: VerifierDeps, file: string): Promise<Veri
       outcome = { status: 'needs-you', reason: err instanceof Error ? err.message : String(err) };
     }
   }
-  unit.status = outcome.status;
-  if (outcome.reason !== undefined) unit.reason = outcome.reason;
-  else delete unit.reason;
+  // A follow-up reloads the state object's contents, so take the unit from it again.
+  const current = (state.units[file] ??= { branch: `janitor/${unitSlug(file)}` });
+  current.status = outcome.status;
+  if (outcome.reason !== undefined) current.reason = outcome.reason;
+  else delete current.reason;
   saveFixerState(config.stateDir, state);
   log(deps, 'unit_verdict', { file, ...outcome });
   return outcome;

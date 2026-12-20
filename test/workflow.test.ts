@@ -120,6 +120,36 @@ describe('units workflow on real Omega', () => {
   });
 });
 
+describe('stop leaves untouched units alone', () => {
+  const stoppedFix = (s: ReturnType<typeof setup>, startA: boolean): UnitsDeps => ({
+    ...s.deps,
+    async fixUnit(file) {
+      s.calls.push(`fix:${file}`);
+      if (startA) {
+        saveFixerState(s.config.stateDir, { night: nightKey(new Date()), costUsd: 0, startedUnits: [A], units: {} });
+      }
+      return { done: 0, stoppedBy: 'stop-file' };
+    },
+  });
+
+  it('units never started get no fix, no verify, no verdict; only skipped events', async () => {
+    const s = setup();
+    expect(await runUnits(stoppedFix(s, false))).toBe('succeeded');
+    expect(s.calls).toEqual([`fix:${A}`]); // the first call found the stop; nothing else ran
+    const skipped = s.events().filter((e) => e.event === 'unit_skipped');
+    expect(skipped.map((e) => [e.detail['step'], e.detail['file'], e.detail['reason']])).toEqual([
+      ['verify', A, 'stopped'], ['fix', B, 'stopped'], ['verify', B, 'stopped'],
+    ]);
+    expect(s.events().map((e) => e.event)).not.toContain('window_closed');
+  });
+
+  it('a unit that had started is still verified; the rest is skipped', async () => {
+    const s = setup();
+    await runUnits(stoppedFix(s, true));
+    expect(s.calls).toEqual([`fix:${A}`, `verify:${A}`]);
+  });
+});
+
 describe('superstep limit', () => {
   it('sizes the limit from the graph: 2 per unit plus a margin', () => {
     expect(maxSuperstepsFor(0)).toBeGreaterThanOrEqual(20);

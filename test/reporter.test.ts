@@ -165,6 +165,45 @@ describe('computeReport', () => {
   });
 });
 
+describe('repeated events and follow-ups', () => {
+  const stopEvents: RunLogEntry[] = [
+    ev('2026-12-19T22:00:00.000Z', 'stopped', { reason: 'stop-file', costUsd: 1, unitsStarted: 2 }),
+    ev('2026-12-19T22:00:01.000Z', 'stopped', 'stop file ./STOP present', wf),
+    ev('2026-12-19T22:00:02.000Z', 'stopped', { reason: 'stop-file' }),
+    ...['U1', 'U2', 'U3'].flatMap((u, i) => [
+      ev(`2026-12-19T22:00:0${3 + i}.000Z`, 'unit_skipped', { file: `src/main/java/${u}.java`, step: 'fix', reason: 'stopped' }, wf),
+      ev(`2026-12-19T22:00:0${3 + i}.500Z`, 'unit_skipped', { file: `src/main/java/${u}.java`, step: 'verify', reason: 'stopped' }, wf),
+    ]),
+  ];
+
+  it('collapses repeated stop events into one line with the number of units not started', () => {
+    const r = computeReport(stopEvents, [], undefined, NIGHT);
+    expect(r.details.stops).toHaveLength(1);
+    expect(r.details.unitsNotStarted).toBe(3);
+    const md = renderReport(r, 'x');
+    expect(md).toContain('- Stopped by STOP file (x3, last at 2026-12-19 22:00:02 UTC) at 2026-12-19 22:00:00 UTC, 3 units not started');
+    expect(md.match(/Stopped by STOP file/g)?.length).toBeLessThanOrEqual(2); // stops list + timeline, once each
+  });
+
+  it('collapses identical timeline and timeout entries', () => {
+    const same = (ts: string) => ev(ts, 'verify', { timedOut: true }, { key: 'k' });
+    const r = computeReport([same('2026-12-19T22:00:00.000Z'), same('2026-12-19T22:05:00.000Z')], [], undefined, NIGHT);
+    expect(r.details.timeouts).toHaveLength(1);
+    expect(r.details.timeouts[0]?.text).toContain('x2');
+    expect(r.stats.timeouts).toBe(2);
+  });
+
+  it('sums issues fixed after SonarQube feedback and shows them in the headline numbers', () => {
+    const events = [
+      ev('2026-12-19T22:00:00.000Z', 'follow_up_result', { outcome: 'clean', rounds: 1, fixed: 1 }, ver),
+      ev('2026-12-19T23:00:00.000Z', 'follow_up_result', { outcome: 'round-limit', rounds: 2, fixed: 2 }, ver),
+    ];
+    const r = computeReport(events, [], undefined, NIGHT);
+    expect(r.stats.fixedAfterFeedback).toBe(3);
+    expect(renderReport(r, 'x')).toContain('| Fixed after SonarQube feedback | 3 |');
+  });
+});
+
 describe('renderReport', () => {
   const md = renderReport(report(), 'INTRO TEXT');
 

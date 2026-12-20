@@ -151,6 +151,9 @@ function eventHandler(deps: UnitsDeps, saveCheckpoints: boolean, phase: Phase) {
   };
 }
 
+/** Run logs that already hold a "stopped" event, so the night logs only one. */
+const stopLogged = new WeakSet<RunLog>();
+
 /**
  * After the window closes the graph still runs to its end, but every step of a unit that was not
  * started is skipped; a unit that already started is finished, including its verify step.
@@ -160,23 +163,34 @@ function unitsRunner(deps: UnitsDeps, phase: Phase, units: number): Runner {
   const closed = (): boolean => nowOf(deps).getTime() >= deadline.getTime();
   const fixedHere = new Set<string>();
   let announced = false;
-  const skip = (step: string, file: string): StepOutput => {
+  /** Set once a Fixer call reports a stop (STOP file, cost cap, infra errors): units never started are left untouched. */
+  let stopped = false;
+  const skip = (step: string, file: string, reason: 'window_closed' | 'stopped'): StepOutput => {
     const detail = { phase, step, file, deadline: deadline.toISOString() };
-    if (!announced) {
+    if (reason === 'window_closed' && !announced) {
       announced = true;
       deps.runLog.log({ step: 'night', agent: 'workflow', event: 'window_closed', detail });
     }
-    deps.runLog.log({ step: 'night', agent: 'workflow', event: 'unit_skipped', detail: { ...detail, reason: 'window_closed' } });
-    return { skipped: 'window_closed' };
+    deps.runLog.log({ step: 'night', agent: 'workflow', event: 'unit_skipped', detail: { ...detail, reason } });
+    return { skipped: reason };
   };
+  const skipReason = (): 'window_closed' | 'stopped' | undefined => (stopped ? 'stopped' : closed() ? 'window_closed' : undefined);
   const fix = async (file: string): Promise<StepOutput> => {
-    if (closed()) return skip('fix', file);
-    fixedHere.add(file);
-    return deps.fixUnit(file);
+    const why = skipReason();
+    if (why !== undefined) return skip('fix', file, why);
+    const out = await deps.fixUnit(file);
+    if (out['stoppedBy'] !== undefined && out['stoppedBy'] !== null) {
+      stopped = true;
+      stopLogged.add(deps.runLog); // the Fixer already logged its one "stopped" event
+    } else {
+      fixedHere.add(file);
+    }
+    return out;
   };
   const verify = async (file: string): Promise<StepOutput> => {
-    if (closed() && !fixedHere.has(file) && !loadFixerState(deps.config.stateDir, nightKey(nowOf(deps))).startedUnits.includes(file)) {
-      return skip('verify', file);
+    const why = skipReason();
+    if (why !== undefined && !fixedHere.has(file) && !loadFixerState(deps.config.stateDir, nightKey(nowOf(deps))).startedUnits.includes(file)) {
+      return skip('verify', file, why);
     }
     return deps.verifyUnit(file);
   };
@@ -265,6 +279,7 @@ async function runPhases(deps: NightDeps): Promise<string> {
   mkdirSync(config.stateDir, { recursive: true });
   if (existsSync(config.stopFile)) {
     runLog.log({ step: 'night', agent: 'workflow', event: 'stopped', detail: `stop file ${config.stopFile} present` });
+    stopLogged.add(runLog);
     return 'stopped';
   }
   if (deps.preflight !== undefined) {
@@ -301,11 +316,12 @@ function testPhaseBlocker(deps: NightDeps): string | undefined {
   const now = nowOf(deps);
   const reason = stopReason(config, loadFixerState(config.stateDir, nightKey(now)), true);
   if (reason === 'stop-file') {
-    runLog.log({ step: 'night', agent: 'workflow', event: 'stopped', detail: `stop file ${config.stopFile} present` });
+    if (!stopLogged.has(runLog)) runLog.log({ step: 'night', agent: 'workflow', event: 'stopped', detail: `stop file ${config.stopFile} present` });
+    stopLogged.add(runLog);
     return 'stopped';
   }
   if (reason === 'infra_error') {
-    runLog.log({ step: 'night', agent: 'workflow', event: 'stopped', detail: { reason: 'infra_error' } });
+    if (!stopLogged.has(runLog)) runLog.log({ step: 'night', agent: 'workflow', event: 'stopped', detail: { reason: 'infra_error' } });
     return 'infra_error';
   }
   const deadline = windowDeadline(deps);
