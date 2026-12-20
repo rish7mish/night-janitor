@@ -26,10 +26,12 @@ import {
   toolStep,
 } from '@future-agi/omega-core';
 import type { Config } from './config.js';
-import { loadFixerState, nightKey } from './lib/fixerstate.js';
+import { stopReason } from './agents/fixer.js';
+import { loadFixerState, nightKey, saveFixerState } from './lib/fixerstate.js';
 import type { RunLog } from './lib/runlog.js';
+import { nextClockAfter } from './lib/window.js';
 import { loadPlan, remainingPlan, savePlan } from './plan.js';
-import type { Plan } from './plan.js';
+import type { Phase, Plan } from './plan.js';
 
 export type StepOutput = Record<string, string | number | boolean | null>;
 
@@ -38,11 +40,13 @@ export interface UnitsDeps {
   readonly runLog: RunLog;
   fixUnit(file: string): Promise<StepOutput>;
   verifyUnit(file: string): Promise<StepOutput>;
+  /** Clock for the time window; tests inject one. */
+  readonly now?: () => Date;
 }
 
 export interface NightDeps extends UnitsDeps {
-  /** Runs the Scout, merges the queue and writes state/plan.json. */
-  scoutAndPlan(): Promise<StepOutput>;
+  /** Runs the Scout (test tier enabled for phase 'test'), merges the queue and writes plan.json / plan-test.json. */
+  scoutAndPlan(phase: Phase): Promise<StepOutput>;
 }
 
 interface RunStatus {
@@ -91,7 +95,7 @@ export function buildScoutWorkflow() {
 }
 
 /** One fix step and one verify step per unit, in plan order. */
-export function buildUnitsWorkflow(plan: Plan) {
+export function buildUnitsWorkflow(plan: Plan, phase: Phase = 'main') {
   const steps: Step[] = [inputStep()];
   for (const u of plan.units) {
     steps.push(toolStep(`fix_${u.slug}`, 'fix_unit', { arguments: { file: u.file } }));
@@ -99,14 +103,33 @@ export function buildUnitsWorkflow(plan: Plan) {
   }
   steps.push(toolStep('reporter', 'reporter', { arguments: { agent: 'reporter' } }));
   steps.push(outputStep('final', { inputFrom: 'nodes.reporter.content' }));
-  return defineWorkflow({ id: 'night-janitor-units', name: 'Night Janitor: fix and verify each file unit', steps }).workflow;
+  const id = phase === 'main' ? 'night-janitor-units' : `night-janitor-units-${phase}`;
+  return defineWorkflow({ id, name: `Night Janitor: fix and verify each file unit (${phase})`, steps }).workflow;
 }
 
-const ckptFile = (config: Config): string => join(config.stateDir, 'checkpoint.json');
+const ckptFile = (config: Config, phase: Phase): string =>
+  join(config.stateDir, phase === 'main' ? 'checkpoint.json' : 'checkpoint-test.json');
+
+const nowOf = (deps: UnitsDeps): Date => (deps.now ?? (() => new Date()))();
+
+/**
+ * When the night stops starting new units. Fixed on the first call of the night and kept in fixer.json,
+ * so a resume after the window closed stays closed.
+ */
+export function windowDeadline(deps: UnitsDeps): Date {
+  const { config } = deps;
+  const now = nowOf(deps);
+  const state = loadFixerState(config.stateDir, nightKey(now));
+  if (state.windowEnd === undefined) {
+    state.windowEnd = nextClockAfter(now, config.lastUnitStart).toISOString();
+    saveFixerState(config.stateDir, state);
+  }
+  return new Date(state.windowEnd);
+}
 
 /** Saves each Omega checkpoint atomically and mirrors Omega's events into the run log. */
-function eventHandler(deps: UnitsDeps, saveCheckpoints: boolean) {
-  const path = ckptFile(deps.config);
+function eventHandler(deps: UnitsDeps, saveCheckpoints: boolean, phase: Phase) {
+  const path = ckptFile(deps.config, phase);
   return (event: AgentWorkflowStreamEvent): void => {
     if (event.kind === 'workflow.checkpointed' && event.checkpoint !== undefined) {
       if (saveCheckpoints) {
@@ -126,40 +149,68 @@ function eventHandler(deps: UnitsDeps, saveCheckpoints: boolean) {
   };
 }
 
-function unitsRunner(deps: UnitsDeps): Runner {
+/**
+ * After the window closes the graph still runs to the Reporter, but every step of a unit that was not
+ * started is skipped; a unit that already started is finished, including its verify step.
+ */
+function unitsRunner(deps: UnitsDeps, phase: Phase): Runner {
+  const deadline = windowDeadline(deps);
+  const closed = (): boolean => nowOf(deps).getTime() >= deadline.getTime();
+  const fixedHere = new Set<string>();
+  let announced = false;
+  const skip = (step: string, file: string): StepOutput => {
+    const detail = { phase, step, file, deadline: deadline.toISOString() };
+    if (!announced) {
+      announced = true;
+      deps.runLog.log({ step: 'night', agent: 'workflow', event: 'window_closed', detail });
+    }
+    deps.runLog.log({ step: 'night', agent: 'workflow', event: 'unit_skipped', detail: { ...detail, reason: 'window_closed' } });
+    return { skipped: 'window_closed' };
+  };
+  const fix = async (file: string): Promise<StepOutput> => {
+    if (closed()) return skip('fix', file);
+    fixedHere.add(file);
+    return deps.fixUnit(file);
+  };
+  const verify = async (file: string): Promise<StepOutput> => {
+    if (closed() && !fixedHere.has(file) && !loadFixerState(deps.config.stateDir, nightKey(nowOf(deps))).startedUnits.includes(file)) {
+      return skip('verify', file);
+    }
+    return deps.verifyUnit(file);
+  };
   const tools = new ToolRegistry();
-  tools.register(unitTool('fix_unit', 'Fix one file unit: Tirion fixes, mvn verifies, commits locally', deps.fixUnit));
-  tools.register(unitTool('verify_unit', 'Push the unit branch, open a draft PR, wait for SonarQube', deps.verifyUnit));
+  tools.register(unitTool('fix_unit', 'Fix one file unit: Tirion fixes, mvn verifies, commits locally', fix));
+  tools.register(unitTool('verify_unit', 'Push the unit branch, open a draft PR, wait for SonarQube', verify));
   tools.register(reporterStub(deps.runLog));
   const runtime = new OmegaRuntime({ tools, providers: new ProviderRegistry() });
-  return new AgentWorkflowRunner({ runtime, agents: [], onEvent: eventHandler(deps, true) });
+  return new AgentWorkflowRunner({ runtime, agents: [], onEvent: eventHandler(deps, true, phase) });
 }
 
-async function freshRun(deps: UnitsDeps, runner: Runner, plan: Plan): Promise<RunStatus> {
-  deps.runLog.log({ step: 'night', agent: 'workflow', event: 'omega_run_fresh', detail: { units: plan.units.length } });
-  return runner.run(buildUnitsWorkflow(plan), { input: { job: 'night' } });
+async function freshRun(deps: UnitsDeps, runner: Runner, plan: Plan, phase: Phase): Promise<RunStatus> {
+  deps.runLog.log({ step: 'night', agent: 'workflow', event: 'omega_run_fresh', detail: { phase, units: plan.units.length } });
+  return runner.run(buildUnitsWorkflow(plan, phase), { input: { job: 'night', phase } });
 }
 
 /** Resume from the saved checkpoint; if Omega refuses, rebuild a fresh graph from the unsettled units. */
-async function resumeRun(deps: UnitsDeps, runner: Runner, plan: Plan): Promise<RunStatus> {
-  const path = ckptFile(deps.config);
+async function resumeRun(deps: UnitsDeps, runner: Runner, plan: Plan, phase: Phase): Promise<RunStatus> {
+  const path = ckptFile(deps.config, phase);
   const { checkpoint } = JSON.parse(readFileSync(path, 'utf8')) as { checkpoint: AgentWorkflowCheckpoint };
   deps.runLog.log({
     step: 'night',
     agent: 'workflow',
     event: 'omega_resume',
-    detail: { message: `RESUME from superstep=${checkpoint.superstep}`, superstep: checkpoint.superstep, next: checkpoint.nextNodeIds },
+    detail: { message: `RESUME from superstep=${checkpoint.superstep}`, phase, superstep: checkpoint.superstep, next: checkpoint.nextNodeIds },
   });
   try {
-    return await runner.resume(buildUnitsWorkflow(plan), { input: checkpoint.state['input'] ?? null }, { checkpoint });
+    return await runner.resume(buildUnitsWorkflow(plan, phase), { input: checkpoint.state['input'] ?? null }, { checkpoint });
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
-    deps.runLog.log({ step: 'night', agent: 'workflow', event: 'omega_resume_refused', detail: { reason } });
+    deps.runLog.log({ step: 'night', agent: 'workflow', event: 'omega_resume_refused', detail: { phase, reason } });
     rmSync(path, { force: true });
-    const state = loadFixerState(deps.config.stateDir, nightKey(new Date()));
+    const state = loadFixerState(deps.config.stateDir, nightKey(nowOf(deps)));
     const remaining = remainingPlan(plan, state.units);
-    savePlan(deps.config.stateDir, remaining);
-    return remaining.units.length === 0 ? emptyRun() : freshRun(deps, runner, remaining);
+    savePlan(deps.config.stateDir, remaining, phase);
+    return remaining.units.length === 0 ? emptyRun() : freshRun(deps, runner, remaining, phase);
   }
 }
 
@@ -167,27 +218,27 @@ function emptyRun(): RunStatus {
   return { status: 'succeeded' };
 }
 
-/** Run (or resume) the units workflow from state/plan.json. Returns Omega's run status. */
-export async function runUnits(deps: UnitsDeps, runner: Runner = unitsRunner(deps)): Promise<string> {
-  const plan = loadPlan(deps.config.stateDir);
-  const path = ckptFile(deps.config);
+/** Run (or resume) the units workflow of a phase from its plan file. Returns Omega's run status. */
+export async function runUnits(deps: UnitsDeps, phase: Phase = 'main', runner: Runner = unitsRunner(deps, phase)): Promise<string> {
+  const plan = loadPlan(deps.config.stateDir, phase);
+  const path = ckptFile(deps.config, phase);
   if (plan === undefined || plan.units.length === 0) {
-    deps.runLog.log({ step: 'night', agent: 'workflow', event: 'no_units', detail: null });
+    deps.runLog.log({ step: 'night', agent: 'workflow', event: 'no_units', detail: { phase } });
     rmSync(path, { force: true });
     return 'succeeded';
   }
-  const result = existsSync(path) ? await resumeRun(deps, runner, plan) : await freshRun(deps, runner, plan);
-  deps.runLog.log({ step: 'night', agent: 'workflow', event: 'omega_finished', detail: { status: result.status } });
+  const result = existsSync(path) ? await resumeRun(deps, runner, plan, phase) : await freshRun(deps, runner, plan, phase);
+  deps.runLog.log({ step: 'night', agent: 'workflow', event: 'omega_finished', detail: { phase, status: result.status } });
   if (result.status === 'succeeded') rmSync(path, { force: true });
   return result.status;
 }
 
-async function runScoutWorkflow(deps: NightDeps): Promise<void> {
+async function runScoutWorkflow(deps: NightDeps, phase: Phase): Promise<void> {
   const tools = new ToolRegistry();
-  tools.register(tool({ name: 'scout', description: 'Scout and plan', inputSchema: { project: 'string' }, execute: async () => deps.scoutAndPlan() }));
+  tools.register(tool({ name: 'scout', description: 'Scout and plan', inputSchema: { project: 'string' }, execute: async () => deps.scoutAndPlan(phase) }));
   const runtime = new OmegaRuntime({ tools, providers: new ProviderRegistry() });
-  const runner = new AgentWorkflowRunner({ runtime, agents: [], onEvent: eventHandler(deps, false) });
-  const result = await runner.run(buildScoutWorkflow(), { input: { job: 'scout' } });
+  const runner = new AgentWorkflowRunner({ runtime, agents: [], onEvent: eventHandler(deps, false, phase) });
+  const result = await runner.run(buildScoutWorkflow(), { input: { job: 'scout', phase } });
   if (result.status !== 'succeeded') throw new Error(`scout workflow ${result.status}`);
 }
 
@@ -198,7 +249,42 @@ export async function runNight(deps: NightDeps): Promise<string> {
     runLog.log({ step: 'night', agent: 'workflow', event: 'stopped', detail: `stop file ${config.stopFile} present` });
     return 'stopped';
   }
-  const resuming = existsSync(ckptFile(config)) && loadPlan(config.stateDir) !== undefined;
-  if (!resuming) await runScoutWorkflow(deps);
-  return runUnits(deps);
+  const testResuming = existsSync(ckptFile(config, 'test')) && loadPlan(config.stateDir, 'test') !== undefined;
+  if (!testResuming) {
+    const status = await runPhase(deps, 'main');
+    if (status !== 'succeeded') return status;
+    const blocked = testPhaseBlocker(deps);
+    if (blocked !== undefined) return blocked;
+  }
+  return runPhase(deps, 'test');
+}
+
+/** Scout (unless resuming a checkpoint) and then run the units workflow of one phase. */
+async function runPhase(deps: NightDeps, phase: Phase): Promise<string> {
+  const { config, runLog } = deps;
+  runLog.log({ step: 'night', agent: 'workflow', event: 'phase_start', detail: { phase } });
+  const resuming = existsSync(ckptFile(config, phase)) && loadPlan(config.stateDir, phase) !== undefined;
+  if (!resuming) await runScoutWorkflow(deps, phase);
+  return runUnits(deps, phase);
+}
+
+/** Returns the night's final status when the test phase must not start (it could only skip every unit). */
+function testPhaseBlocker(deps: NightDeps): string | undefined {
+  const { config, runLog } = deps;
+  const now = nowOf(deps);
+  const reason = stopReason(config, loadFixerState(config.stateDir, nightKey(now)), true);
+  if (reason === 'stop-file') {
+    runLog.log({ step: 'night', agent: 'workflow', event: 'stopped', detail: `stop file ${config.stopFile} present` });
+    return 'stopped';
+  }
+  const deadline = windowDeadline(deps);
+  if (now.getTime() >= deadline.getTime()) {
+    runLog.log({ step: 'night', agent: 'workflow', event: 'window_closed', detail: { phase: 'test', deadline: deadline.toISOString(), note: 'test phase not started' } });
+    return 'succeeded';
+  }
+  if (reason !== undefined) {
+    runLog.log({ step: 'night', agent: 'workflow', event: 'phase_skipped', detail: { phase: 'test', reason } });
+    return 'succeeded';
+  }
+  return undefined;
 }

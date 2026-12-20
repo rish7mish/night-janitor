@@ -12,6 +12,8 @@ export interface UnitState {
   pushedSha?: string;
   pushedAt?: string;
   prNumber?: number;
+  /** Body of the last PR comment we posted; a comment is only posted when the verdict text changes. */
+  lastVerdict?: string;
 }
 
 export type UnitStatus = 'verified' | 'needs-you' | 'no-commits';
@@ -25,6 +27,8 @@ export interface FixerState {
   costUsd: number;
   /** Units (files) started tonight; maxPrsPerNight counts these. */
   startedUnits: string[];
+  /** ISO time after which no new unit starts tonight; fixed on the first run of the night so resumes keep it. */
+  windowEnd?: string;
   units: Record<string, UnitState>;
 }
 

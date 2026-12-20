@@ -18,6 +18,8 @@ export interface Config {
   readonly forkRepo: string;
   readonly ruleTiers: readonly RuleTier[];
   readonly maxPrsPerNight: number;
+  /** Local "HH:MM": after the first such time following the run's start, no new unit is started. */
+  readonly lastUnitStart: string;
   readonly maxCostUsd: number;
   readonly stopFile: string;
   readonly stateDir: string;
@@ -49,6 +51,13 @@ function positiveNumber(raw: string | undefined, fallback: number, name: string)
   return n;
 }
 
+/** Validates a local "HH:MM" clock time (24h). */
+export function clockTime(raw: string | undefined, fallback: string, name: string): string {
+  const value = raw === undefined || raw === '' ? fallback : raw;
+  if (!/^([01]?\d|2[0-3]):[0-5]\d$/.test(value)) throw new Error(`${name} must look like HH:MM (24h), got "${value}"`);
+  return value;
+}
+
 export function buildTiers(testTierEnabled: boolean): readonly RuleTier[] {
   return [
     {
@@ -76,7 +85,8 @@ export function loadConfig(env: Env = process.env): Config {
     targetRepoPath: env['TARGET_REPO_PATH'] ?? '',
     forkRepo,
     ruleTiers: buildTiers(env['ENABLE_TEST_TIER'] === 'true'),
-    maxPrsPerNight: positiveNumber(env['MAX_PRS_PER_NIGHT'], 40, 'MAX_PRS_PER_NIGHT'),
+    maxPrsPerNight: positiveNumber(env['MAX_PRS_PER_NIGHT'], 150, 'MAX_PRS_PER_NIGHT'),
+    lastUnitStart: clockTime(env['NIGHT_LAST_UNIT_START'], '06:30', 'NIGHT_LAST_UNIT_START'),
     maxCostUsd: positiveNumber(env['MAX_COST_USD'], 10, 'MAX_COST_USD'),
     stopFile: env['STOP_FILE'] ?? './STOP',
     stateDir: env['STATE_DIR'] ?? 'state',

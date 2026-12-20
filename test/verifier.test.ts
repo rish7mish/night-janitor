@@ -182,6 +182,40 @@ describe('stale gate guard', () => {
   });
 });
 
+describe('verifier: comment dedupe', () => {
+  const draftComments = (calls: string[]) => calls.filter((c) => c.startsWith('comment:Left as draft'));
+
+  it('re-running with the same verdict posts no second comment', async () => {
+    const s = setup({ gate: 'ERROR', lists: [[analysed(SHA, 'ERROR')]] });
+    await verifyUnit(s.deps, FILE);
+    await verifyUnit(s.deps, FILE);
+    expect(draftComments(s.calls)).toHaveLength(1);
+    expect(s.events().map((e) => e.event)).toContain('comment_skipped');
+    expect(loadFixerState(s.config.stateDir, nightKey(new Date(T0))).units[FILE]?.lastVerdict).toBe('Left as draft: quality gate ERROR, 0 new issue(s).');
+  });
+
+  it('a changed verdict is commented again', async () => {
+    const opts: Opts = { gate: 'ERROR', lists: [[analysed(SHA, 'ERROR')]] };
+    const s = setup(opts);
+    await verifyUnit(s.deps, FILE);
+    opts.issues = 2;
+    await verifyUnit(s.deps, FILE);
+    expect(draftComments(s.calls)).toEqual([
+      'comment:Left as draft: quality gate ERROR, 0 new issue(s).',
+      'comment:Left as draft: quality gate ERROR, 2 new issue(s).',
+    ]);
+  });
+
+  it('draft verdict followed by verified comments with the verified text', async () => {
+    const opts: Opts = { gate: 'ERROR', lists: [[analysed(SHA, 'ERROR')]] };
+    const s = setup(opts);
+    await verifyUnit(s.deps, FILE);
+    opts.gate = 'OK';
+    await verifyUnit(s.deps, FILE);
+    expect(s.calls).toContain(`comment:${VERIFIED_COMMENT}`);
+  });
+});
+
 describe('github, title, body, mvn', () => {
   it('every gh command carries --repo rish7mish/joda-time and nothing merges', async () => {
     const seen: string[][] = [];
@@ -210,6 +244,13 @@ describe('github, title, body, mvn', () => {
     const body = buildPrBody([done('k1', 400)]);
     expect(body).toContain('| Issue | Rule | Line | Commit | Test result | Cost |');
     expect(body).toContain('| k1 | java:S1905 | 400 | k1000000 | mvn test passed | $0.12 |');
+  });
+
+  it('cost column shows a dash when the cost is unknown, and $0.00 only for a real zero', () => {
+    const row = (costUsd: number | undefined) => buildPrBody([{ ...done('k1', 400), costUsd }]).split('\n')[2];
+    expect(row(undefined)).toBe('| k1 | java:S1905 | 400 | k1000000 | mvn test passed | \u2013 |');
+    expect(row(0)).toContain('| $0.00 |');
+    expect(row(0.5)).toContain('| $0.50 |');
   });
 
   it('mvn uses a constant command and never a shell option', () => {

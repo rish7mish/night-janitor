@@ -5,18 +5,24 @@ import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { nightKey, saveFixerState } from '../src/lib/fixerstate.js';
 import { createRunLog } from '../src/lib/runlog.js';
-import { loadPlan, planUnits, remainingPlan, savePlan } from '../src/plan.js';
+import { PHASE_PREFIX, loadPlan, planUnits, remainingPlan, savePlan } from '../src/plan.js';
+import type { Phase } from '../src/plan.js';
 import type { QueueEntry } from '../src/agents/scout.js';
-import { buildUnitsWorkflow, runUnits } from '../src/workflow.js';
-import type { UnitsDeps } from '../src/workflow.js';
+import { buildUnitsWorkflow, runNight, runUnits } from '../src/workflow.js';
+import type { NightDeps, UnitsDeps } from '../src/workflow.js';
 
 const A = 'src/main/java/A.java';
 const B = 'src/main/java/B.java';
+const T = 'src/test/java/TestT.java';
 const entry = (key: string, file: string, status: QueueEntry['status']): QueueEntry => ({
   key, rule: 'r', file, line: 1, message: 'm', status, recheckBeforeFix: true,
 });
 
-function setup(failFirstFixOn?: string) {
+interface Clock {
+  t: Date;
+}
+
+function setup(failFirstFixOn?: string, clock?: Clock, onFix?: (file: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'nj-wf-'));
   const config = { ...loadConfig({}), stateDir: join(dir, 'state'), runsDir: join(dir, 'runs'), stopFile: join(dir, 'STOP') };
   const calls: string[] = [];
@@ -25,8 +31,10 @@ function setup(failFirstFixOn?: string) {
   const deps: UnitsDeps = {
     config,
     runLog,
+    ...(clock === undefined ? {} : { now: () => clock.t }),
     async fixUnit(file) {
       calls.push(`fix:${file}`);
+      onFix?.(file);
       if (file === failFirstFixOn && !failed) {
         failed = true;
         throw new Error('simulated crash');
@@ -109,5 +117,107 @@ describe('units workflow on real Omega', () => {
     savePlan(s.config.stateDir, { units: [] });
     expect(await runUnits(s.deps)).toBe('succeeded');
     expect(s.calls).toEqual([]);
+  });
+});
+
+describe('time window', () => {
+  const evening = () => new Date(2026, 2, 4, 22, 0);
+  const morning = () => new Date(2026, 2, 5, 6, 31);
+
+  it('finishes the current unit, starts no new one, still reaches the reporter, logs window_closed', async () => {
+    const clock: Clock = { t: evening() };
+    const s = setup(undefined, clock, (file) => {
+      if (file === A) clock.t = morning();
+    });
+    expect(await runUnits(s.deps)).toBe('succeeded');
+    expect(s.calls).toEqual([`fix:${A}`, `verify:${A}`]);
+    const names = s.events().map((e) => e.event);
+    expect(names.filter((n) => n === 'window_closed')).toHaveLength(1);
+    expect(s.events().filter((e) => e.event === 'unit_skipped').map((e) => e.detail['file'])).toEqual([B, B]);
+    expect(names).toContain('not_implemented'); // the Reporter stub ran
+  });
+
+  it('an open window skips nothing', async () => {
+    const s = setup(undefined, { t: evening() });
+    await runUnits(s.deps);
+    expect(s.calls).toHaveLength(4);
+    expect(s.events().map((e) => e.event)).not.toContain('window_closed');
+  });
+
+  it('a resume after the window closed does not start the interrupted unit late', async () => {
+    const clock: Clock = { t: evening() };
+    const s = setup(B, clock);
+    expect(await runUnits(s.deps)).not.toBe('succeeded'); // fix A, verify A, fix B crashes
+    clock.t = morning();
+    s.calls.length = 0;
+    expect(await runUnits(s.deps)).toBe('succeeded');
+    expect(s.calls).toEqual([]); // B was never fixed, so it is skipped, not started late
+    expect(s.events().map((e) => e.event)).toContain('window_closed');
+  });
+});
+
+describe('night: main phase then test phase', () => {
+  const evening = () => new Date(2026, 2, 4, 22, 0);
+  const queue = [entry('a', A, 'pending'), entry('t', T, 'pending')];
+
+  function night(failFirstFixOn?: string, clock: Clock = { t: evening() }, onFix?: (file: string) => void) {
+    const s = setup(failFirstFixOn, clock, onFix);
+    const scouts: Phase[] = [];
+    const deps: NightDeps = {
+      ...s.deps,
+      async scoutAndPlan(phase) {
+        scouts.push(phase);
+        const plan = planUnits(queue, {}, PHASE_PREFIX[phase]);
+        savePlan(s.config.stateDir, plan, phase);
+        return { units: plan.units.length };
+      },
+    };
+    return { ...s, deps, scouts };
+  }
+
+  it('runs the main units, scouts again for the test tier, then runs the test units', async () => {
+    const s = night();
+    expect(await runNight(s.deps)).toBe('succeeded');
+    expect(s.scouts).toEqual(['main', 'test']);
+    expect(s.calls).toEqual([`fix:${A}`, `verify:${A}`, `fix:${T}`, `verify:${T}`]);
+    expect(s.events().filter((e) => e.event === 'phase_start').map((e) => e.detail['phase'])).toEqual(['main', 'test']);
+    expect(loadPlan(s.config.stateDir, 'main')?.units.map((u) => u.file)).toEqual([A]);
+    expect(existsSync(join(s.config.stateDir, 'plan-test.json'))).toBe(true);
+    expect(loadPlan(s.config.stateDir, 'test')?.units.map((u) => u.file)).toEqual([T]);
+    expect(existsSync(s.ckpt)).toBe(false);
+    expect(existsSync(join(s.config.stateDir, 'checkpoint-test.json'))).toBe(false);
+  });
+
+  it('a crash in the test phase resumes there, without scouting or redoing the main phase', async () => {
+    const s = night(T);
+    expect(await runNight(s.deps)).not.toBe('succeeded');
+    expect(existsSync(join(s.config.stateDir, 'checkpoint-test.json'))).toBe(true);
+    s.calls.length = 0;
+    expect(await runNight(s.deps)).toBe('succeeded');
+    expect(s.calls).toEqual([`fix:${T}`, `verify:${T}`]);
+    expect(s.scouts).toEqual(['main', 'test']);
+    const resume = s.events().find((e) => e.event === 'omega_resume');
+    expect(resume?.detail['phase']).toBe('test');
+  });
+
+  it('a window that closes during the main phase keeps the test phase from starting', async () => {
+    const clock: Clock = { t: evening() };
+    const s = night(undefined, clock, (file) => {
+      if (file === A) clock.t = new Date(2026, 2, 5, 6, 31);
+    });
+    expect(await runNight(s.deps)).toBe('succeeded');
+    expect(s.scouts).toEqual(['main']);
+    expect(s.calls).toEqual([`fix:${A}`, `verify:${A}`]);
+    const names = s.events().map((e) => e.event);
+    expect(names).toContain('window_closed');
+    expect(s.events().filter((e) => e.event === 'phase_start')).toHaveLength(1);
+  });
+
+  it('a STOP file between the phases stops the night', async () => {
+    const s = night(undefined, { t: evening() }, (file) => {
+      if (file === A) writeFileSync(s.config.stopFile, '');
+    });
+    expect(await runNight(s.deps)).toBe('stopped');
+    expect(s.scouts).toEqual(['main']);
   });
 });

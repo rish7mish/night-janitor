@@ -9,7 +9,7 @@ import type { ExecResult } from '../lib/proc.js';
 import type { RunLog } from '../lib/runlog.js';
 import { buildPrompt, parseCost, saysNotPresent } from '../lib/tirion.js';
 import type { TirionRunner } from '../lib/tirion.js';
-import { checkDiff } from './diffguard.js';
+import { checkDiff, isTestFile } from './diffguard.js';
 import { groupByFile, loadQueue, updateEntry } from './scout.js';
 import type { QueueEntry, WorkUnit } from './scout.js';
 
@@ -20,6 +20,8 @@ export interface FixerDeps {
   readonly tirion: TirionRunner;
   /** Runs `mvn -q -B test` in the worktree. */
   readonly verify: (worktree: string) => Promise<ExecResult>;
+  /** Tests run per the surefire reports written at or after `sinceMs`; undefined when there are none. */
+  readonly testCount: (worktree: string, sinceMs: number) => Promise<number | undefined>;
   readonly now?: () => Date;
 }
 
@@ -45,7 +47,11 @@ interface RunCtx {
   readonly deps: FixerDeps;
   readonly state: FixerState;
   readonly summary: FixerSummary;
+  /** Test files: tests run before the unit's first fix; every later run must match it exactly. */
+  readonly baselines: Map<string, number>;
   remaining: number;
+  /** True when Tirion's cost for the current issue could not be read (PR body then shows a dash). */
+  costUnknown: boolean;
 }
 
 type AttemptResult =
@@ -158,6 +164,7 @@ function addCost(run: RunCtx, stdout: string, stderr: string, key: string): numb
   const cost = parseCost(stdout) ?? parseCost(stderr);
   if (cost === undefined) {
     emit(run, 'cost_unparsed', 'no $ amount on the final line; counted as 0', key);
+    run.costUnknown = true;
     return 0;
   }
   run.state.costUsd += cost;
@@ -184,6 +191,7 @@ async function attemptFix(run: RunCtx, wt: string, entry: QueueEntry, failure: s
     target: entry.file,
     issueLine: entry.line,
     rule: entry.rule,
+    testFile: isTestFile(entry.file),
   });
   emit(run, 'diff_guard', guard, entry.key);
   const notPresent = saysNotPresent(t.stdout);
@@ -194,6 +202,28 @@ async function attemptFix(run: RunCtx, wt: string, entry: QueueEntry, failure: s
     return { kind: 'refused', reason };
   }
   return verifyAndCommit(run, wt, entry, attempt, verify);
+}
+
+/** Test files only: the tests run after a fix must equal the baseline. Returns the refusal reason, if any. */
+async function testCountProblem(run: RunCtx, wt: string, entry: QueueEntry, startedMs: number): Promise<string | undefined> {
+  if (!isTestFile(entry.file)) return undefined;
+  const baseline = run.baselines.get(entry.file);
+  const count = await run.deps.testCount(wt, startedMs - 1000);
+  emit(run, 'test_count', { baseline: baseline ?? null, count: count ?? null }, entry.key);
+  if (baseline === undefined || count === undefined) return 'test count unavailable';
+  if (count < baseline) return `test count dropped (${baseline} -> ${count})`;
+  return count === baseline ? undefined : `test count changed (${baseline} -> ${count})`;
+}
+
+/** Runs mvn once before the first fix of a test unit and records how many tests it ran. */
+async function recordBaseline(run: RunCtx, wt: string, file: string): Promise<boolean> {
+  const started = Date.now();
+  const v = await run.deps.verify(wt);
+  const count = v.exitCode === 0 && !v.timedOut ? await run.deps.testCount(wt, started - 1000) : undefined;
+  emit(run, 'test_baseline', { file, exitCode: v.exitCode, timedOut: v.timedOut, count: count ?? null });
+  if (count === undefined) return false;
+  run.baselines.set(file, count);
+  return true;
 }
 
 async function verifyAndCommit(
@@ -207,6 +237,11 @@ async function verifyAndCommit(
   const v = await verify(wt);
   emit(run, 'verify', { attempt, exitCode: v.exitCode, timedOut: v.timedOut, durationMs: Date.now() - started }, entry.key);
   if (v.exitCode === 0 && !v.timedOut) {
+    const countProblem = await testCountProblem(run, wt, entry, started);
+    if (countProblem !== undefined) {
+      await run.deps.git.revert(wt);
+      return { kind: 'refused', reason: countProblem };
+    }
     const sha = await run.deps.git.commit(wt, entry.file, commitMessage(entry));
     return { kind: 'committed', sha };
   }
@@ -222,7 +257,8 @@ function recordOutcome(run: RunCtx, unit: WorkUnit, entry: QueueEntry, result: A
     const unitState = run.state.units[unit.file];
     if (unitState !== undefined) unitState.lastCommit = result.sha;
     save(run);
-    updateEntry(config.stateDir, entry.key, { status: 'done', commit: result.sha, costUsd: base.costUsd });
+    const cost = run.costUnknown ? {} : { costUsd: base.costUsd };
+    updateEntry(config.stateDir, entry.key, { status: 'done', commit: result.sha, ...cost });
     run.summary.done++;
     emit(run, 'issue_outcome', { outcome: 'done', commit: result.sha, ...base }, entry.key);
     emit(run, 'checkpoint', { unit: unit.file, lastCommit: result.sha }, entry.key);
@@ -239,6 +275,7 @@ function recordOutcome(run: RunCtx, unit: WorkUnit, entry: QueueEntry, result: A
 async function fixIssue(run: RunCtx, unit: WorkUnit, wt: string, entry: QueueEntry): Promise<void> {
   const started = Date.now();
   const costBefore = run.state.costUsd;
+  run.costUnknown = false;
   emit(run, 'issue_start', { rule: entry.rule, file: entry.file, line: entry.line }, entry.key);
   let result = await attemptFix(run, wt, entry, undefined, 1);
   if (result.kind === 'tests-failed') result = await attemptFix(run, wt, entry, result.output, 2);
@@ -259,6 +296,13 @@ async function processUnit(run: RunCtx, unit: WorkUnit): Promise<StopReason | un
   emit(run, 'unit_start', { file: unit.file, issues: unit.entries.length });
   // prepareUnit may have requeued orphaned entries (state_mismatch); re-read the unit from the queue.
   const entries = groupByFile(loadQueue(config.stateDir)).find((u) => u.file === unit.file)?.entries ?? unit.entries;
+  const pending = entries.filter((e) => isPending(config.stateDir, e.key));
+  if (isTestFile(unit.file) && pending.length > 0 && !(await recordBaseline(run, wt, unit.file))) {
+    // No trustworthy test count: leave the issues pending for another night instead of burning them.
+    run.summary.skipped += pending.length;
+    emit(run, 'unit_skipped', { file: unit.file, reason: 'test baseline unavailable (mvn failed or no surefire reports)' });
+    return undefined;
+  }
   for (const entry of entries) {
     if (!isPending(config.stateDir, entry.key)) {
       run.summary.skipped++;
@@ -285,7 +329,7 @@ export async function runFixer(deps: FixerDeps, opts: FixerOptions = {}): Promis
   await deps.git.fetchOrigin();
   const state = loadFixerState(config.stateDir, nightKey((deps.now ?? (() => new Date()))()));
   const summary: FixerSummary = { done: 0, alreadyResolved: 0, refused: 0, skipped: 0, costUsd: state.costUsd };
-  const run: RunCtx = { deps, state, summary, remaining: opts.limit ?? Number.POSITIVE_INFINITY };
+  const run: RunCtx = { deps, state, summary, baselines: new Map(), remaining: opts.limit ?? Number.POSITIVE_INFINITY, costUnknown: false };
   const units = groupByFile(loadQueue(config.stateDir)).filter((u) => opts.file === undefined || u.file === opts.file);
   emit(run, 'fixer_start', { units: units.length, file: opts.file ?? null, limit: opts.limit ?? null });
   for (const unit of units) {

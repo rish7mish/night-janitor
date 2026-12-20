@@ -1,4 +1,4 @@
-import { requireTargetRepo } from './config.js';
+import { buildTiers, requireTargetRepo } from './config.js';
 import type { Config } from './config.js';
 import { runFixer } from './agents/fixer.js';
 import type { FixerDeps } from './agents/fixer.js';
@@ -13,7 +13,8 @@ import { mvnTestCommand, nodeExec, toolEnv } from './lib/proc.js';
 import type { RunLog } from './lib/runlog.js';
 import { SonarClient } from './lib/sonar.js';
 import { createTirionRunner } from './lib/tirion.js';
-import { planUnits, savePlan } from './plan.js';
+import { countSurefireTests } from './lib/surefire.js';
+import { PHASE_PREFIX, planUnits, savePlan } from './plan.js';
 import type { NightDeps } from './workflow.js';
 
 /** Real wiring: git and mvn get the parent env minus tokens; Tirion gets the strict allowlist. */
@@ -27,6 +28,7 @@ export function createFixerDeps(config: Config, runLog: RunLog): FixerDeps {
     git: createGit(nodeExec, repo, env, 'origin/main', { name: config.gitName, email: config.gitEmail }),
     tirion: createTirionRunner(config),
     verify: (worktree) => nodeExec(mvn.command, mvn.args, { cwd: worktree, timeoutMs: config.mvnTimeoutMs, env }),
+    testCount: async (worktree, sinceMs) => countSurefireTests(worktree, sinceMs),
   };
 }
 
@@ -67,12 +69,14 @@ export function createNightDeps(config: Config, runLog: RunLog): NightDeps {
   return {
     config,
     runLog,
-    async scoutAndPlan() {
-      const result = await runScout(config, { runLog, fetchIssues: () => sonar.fetchAllOpenIssues(config.sonarProject) });
+    async scoutAndPlan(phase) {
+      // The test phase runs the Scout again with the test tier switched on, whatever ENABLE_TEST_TIER says.
+      const scoutConfig = phase === 'test' ? { ...config, ruleTiers: buildTiers(true) } : config;
+      const result = await runScout(scoutConfig, { runLog, fetchIssues: () => sonar.fetchAllOpenIssues(config.sonarProject) });
       const state = loadFixerState(config.stateDir, nightKey(new Date()));
-      const plan = planUnits(loadQueue(config.stateDir), state.units);
-      savePlan(config.stateDir, plan);
-      runLog.log({ step: 'scout', agent: 'scout', event: 'plan_saved', detail: { units: plan.units.length } });
+      const plan = planUnits(loadQueue(config.stateDir), state.units, PHASE_PREFIX[phase]);
+      savePlan(config.stateDir, plan, phase);
+      runLog.log({ step: 'scout', agent: 'scout', event: 'plan_saved', detail: { phase, units: plan.units.length } });
       return { queued: result.queue.length, units: plan.units.length };
     },
     async fixUnit(file) {

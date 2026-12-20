@@ -15,18 +15,25 @@ export interface Plan {
   readonly units: readonly PlanUnit[];
 }
 
-const planPath = (stateDir: string): string => join(stateDir, 'plan.json');
+/** Night phases: the main tier first, then the test tier (own plan, checkpoint and Scout pass). */
+export type Phase = 'main' | 'test';
 
-export function loadPlan(stateDir: string): Plan | undefined {
-  const path = planPath(stateDir);
+/** Repo-relative prefix of the files a phase works on. */
+export const PHASE_PREFIX: Readonly<Record<Phase, string>> = { main: 'src/main/', test: 'src/test/' };
+
+const planPath = (stateDir: string, phase: Phase): string => join(stateDir, phase === 'main' ? 'plan.json' : 'plan-test.json');
+
+export function loadPlan(stateDir: string, phase: Phase = 'main'): Plan | undefined {
+  const path = planPath(stateDir, phase);
   return existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as Plan) : undefined;
 }
 
 /** Atomic write: temp file then rename. */
-export function savePlan(stateDir: string, plan: Plan): void {
+export function savePlan(stateDir: string, plan: Plan, phase: Phase = 'main'): void {
   mkdirSync(stateDir, { recursive: true });
-  writeFileSync(`${planPath(stateDir)}.tmp`, `${JSON.stringify(plan, null, 2)}\n`);
-  renameSync(`${planPath(stateDir)}.tmp`, planPath(stateDir));
+  const path = planPath(stateDir, phase);
+  writeFileSync(`${path}.tmp`, `${JSON.stringify(plan, null, 2)}\n`);
+  renameSync(`${path}.tmp`, path);
 }
 
 function isSettled(units: Readonly<Record<string, UnitState>>, file: string): boolean {
@@ -34,10 +41,14 @@ function isSettled(units: Readonly<Record<string, UnitState>>, file: string): bo
   return status !== undefined && SETTLED.includes(status);
 }
 
-/** Files with pending issues, or with done commits the Verifier has not settled; sorted for a stable graph. */
-export function planUnits(queue: readonly QueueEntry[], units: Readonly<Record<string, UnitState>>): Plan {
+/**
+ * Files with pending issues, or with done commits the Verifier has not settled; sorted for a stable graph.
+ * Only files under `pathPrefix` count, so the test phase never plans main files and vice versa.
+ */
+export function planUnits(queue: readonly QueueEntry[], units: Readonly<Record<string, UnitState>>, pathPrefix = ''): Plan {
   const files = new Set<string>();
   for (const e of queue) {
+    if (!e.file.startsWith(pathPrefix)) continue;
     if (e.status === 'pending' || (e.status === 'done' && !isSettled(units, e.file))) files.add(e.file);
   }
   const sorted = [...files].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));

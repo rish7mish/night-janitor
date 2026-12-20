@@ -89,7 +89,7 @@ export function prTitle(file: string, n: number): string {
 
 export function buildPrBody(entries: readonly QueueEntry[]): string {
   const rows = entries.map(
-    (e) => `| ${e.key} | ${e.rule} | ${e.line} | ${(e.commit ?? '').slice(0, 8)} | mvn test passed | $${(e.costUsd ?? 0).toFixed(2)} |`,
+    (e) => `| ${e.key} | ${e.rule} | ${e.line} | ${(e.commit ?? '').slice(0, 8)} | mvn test passed | ${e.costUsd === undefined ? '–' : `$${e.costUsd.toFixed(2)}`} |`,
   );
   return ['| Issue | Rule | Line | Commit | Test result | Cost |', '|---|---|---|---|---|---|', ...rows].join('\n');
 }
@@ -129,11 +129,30 @@ async function ensurePr(deps: VerifierDeps, branch: string, file: string, done: 
   return pr;
 }
 
-async function judge(deps: VerifierDeps, file: string, pr: PrRef, sha: string, pushedAtMs: number): Promise<VerifyOutcome> {
+/** Comments only when the verdict text differs from the last one we posted (kept in fixer.json), so re-runs stay quiet. */
+async function postVerdict(deps: VerifierDeps, state: FixerState, unit: UnitState, pr: number, body: string): Promise<void> {
+  if (unit.lastVerdict === body) {
+    log(deps, 'comment_skipped', { pr, reason: 'verdict unchanged since the last comment' });
+    return;
+  }
+  await deps.gh.comment(pr, body);
+  unit.lastVerdict = body;
+  saveFixerState(deps.config.stateDir, state);
+}
+
+async function judge(
+  deps: VerifierDeps,
+  state: FixerState,
+  unit: UnitState,
+  file: string,
+  pr: PrRef,
+  sha: string,
+  pushedAtMs: number,
+): Promise<VerifyOutcome> {
   const waited = await waitForAnalysis(deps, file, pr.number, sha, pushedAtMs);
   if (!waited.ready) {
     const reason = `SonarQube analysis of this commit did not finish within ${Math.round(deps.config.verifyTimeoutMs / 60_000)} min`;
-    await deps.gh.comment(pr.number, `Left as draft: ${reason}.`);
+    await postVerdict(deps, state, unit, pr.number, `Left as draft: ${reason}.`);
     return { status: 'needs-you', reason, pr: pr.number };
   }
   const gate = await deps.sonar.gateStatus(pr.number);
@@ -141,11 +160,11 @@ async function judge(deps: VerifierDeps, file: string, pr: PrRef, sha: string, p
   log(deps, 'gate_result', { file, pr: pr.number, gate, newIssues: issues.length, evidence: waited.evidence });
   if (gate === 'OK' && issues.length === 0) {
     await deps.gh.markReady(pr.number);
-    await deps.gh.comment(pr.number, VERIFIED_COMMENT);
+    await postVerdict(deps, state, unit, pr.number, VERIFIED_COMMENT);
     return { status: 'verified', pr: pr.number };
   }
   const reason = `quality gate ${gate}, ${issues.length} new issue(s)`;
-  await deps.gh.comment(pr.number, `Left as draft: ${reason}.`);
+  await postVerdict(deps, state, unit, pr.number, `Left as draft: ${reason}.`);
   return { status: 'needs-you', reason, pr: pr.number };
 }
 
@@ -160,7 +179,7 @@ async function runVerification(deps: VerifierDeps, state: FixerState, file: stri
   const pr = await ensurePr(deps, branch, file, done);
   unit.prNumber = pr.number;
   saveFixerState(deps.config.stateDir, state);
-  return judge(deps, file, pr, sha, pushedAtMs);
+  return judge(deps, state, unit, file, pr, sha, pushedAtMs);
 }
 
 /** Verify one unit. Idempotent: a verified unit is skipped; push and PR are reused when already present. */

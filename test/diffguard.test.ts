@@ -118,3 +118,34 @@ describe('parseDiffU0', () => {
     ]);
   });
 });
+
+describe('diff guard: test files', () => {
+  const TT = 'src/test/java/A.java';
+  const tguard = (lines: ChangedLine[], rule = 'java:S1130') =>
+    checkDiff({ files: [TT], lines, target: TT, issueLine: 100, rule, testFile: true });
+
+  it('accepts a plain change', () => {
+    expect(tguard([rm(100, 'import java.io.IOException;')])).toEqual({ verdict: 'ok', counted: 1 });
+  });
+
+  it.each(['assert', 'fail(', '@Test', '@Before', '@After', 'expect', 'verify(', 'Assert.'])(
+    'rejects an added or removed line containing %s, with the reason',
+    (token) => {
+      for (const make of [rm, add]) {
+        const v = tguard([make(100, `    foo ${token} bar`)]);
+        expect(v).toMatchObject({ verdict: 'reject' });
+        expect((v as { reason: string }).reason).toContain('test file');
+      }
+    },
+  );
+
+  it('catches assertEquals and Assert.assertTrue spellings', () => {
+    expect(tguard([rm(100, '    assertEquals(1, x);')]).verdict).toBe('reject');
+    expect(tguard([add(100, '    Assert.assertTrue(ok);')]).verdict).toBe('reject');
+    expect(tguard([rm(100, '    // assertEquals(1, x);')], 'java:S125').verdict).toBe('reject');
+  });
+
+  it('is not applied to main files', () => {
+    expect(guard([rm(100, '    assertEquals(1, x);')]).verdict).toBe('ok');
+  });
+});

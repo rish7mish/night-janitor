@@ -22,8 +22,14 @@ describe('config', () => {
     expect(() => loadConfig({ GITHUB_REPO: 'x/y' })).toThrow();
     const c = loadConfig({});
     expect(c.ruleTiers.find((t) => t.name === 'test')?.enabled).toBe(false);
-    expect(c.maxPrsPerNight).toBe(40);
+    expect(c.maxPrsPerNight).toBe(150);
     expect(c.maxCostUsd).toBe(10);
+    expect(c.lastUnitStart).toBe('06:30');
+  });
+  it('NIGHT_LAST_UNIT_START must be HH:MM', () => {
+    expect(loadConfig({ NIGHT_LAST_UNIT_START: '5:45' }).lastUnitStart).toBe('5:45');
+    expect(() => loadConfig({ NIGHT_LAST_UNIT_START: '25:00' })).toThrow(/HH:MM/);
+    expect(() => loadConfig({ NIGHT_LAST_UNIT_START: 'late' })).toThrow(/HH:MM/);
   });
 });
 

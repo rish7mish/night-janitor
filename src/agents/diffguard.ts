@@ -22,11 +22,20 @@ export interface GuardInput {
   readonly target: string;
   readonly issueLine: number;
   readonly rule: string;
+  /** Test files get the stricter guard: no assertion-ish line may be added or removed. */
+  readonly testFile?: boolean;
 }
 
 export const WINDOW = 6;
 export const MAX_COUNTED_LINES = 10;
 export const MAX_COMMENT_RUN = 30;
+
+/** Test files: any added or removed line containing one of these is rejected (case-insensitive, deliberately blunt). */
+const TEST_FORBIDDEN = /assert|fail\(|@Test|@Before|@After|expect|verify\(|Assert\./i;
+
+export function isTestFile(file: string): boolean {
+  return file.startsWith('src/test/');
+}
 
 const BRACE_ONLY = /^\s*\}\s*$/;
 const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
@@ -102,6 +111,13 @@ export function checkDiff(input: GuardInput): GuardVerdict {
   const other = files.find((f) => f !== target);
   if (other !== undefined) return rejection(`changed a file other than the target: ${other}`);
   if (lines.length === 0) return rejection('target file changed but no line changes were found');
+  if (input.testFile === true) {
+    const hit = lines.find((l) => TEST_FORBIDDEN.test(l.text));
+    if (hit !== undefined) {
+      const token = TEST_FORBIDDEN.exec(hit.text)?.[0] ?? '?';
+      return rejection(`test file: ${hit.kind} line ${hit.oldLine} contains "${token}"`);
+    }
+  }
   const run = contiguousCommentRun(lines, issueLine);
   let counted = 0;
   for (const line of lines) {

@@ -17,6 +17,7 @@ import type { TirionResult } from '../src/lib/tirion.js';
 
 const FILE = 'src/main/java/org/joda/time/Partial.java';
 const OTHER = 'src/main/java/org/joda/time/Period.java';
+const TFILE = 'src/test/java/org/joda/time/TestPartial.java';
 const MARKER = 'SECRET_SNIPPET_MARKER';
 
 class FakeGit implements GitOps {
@@ -89,6 +90,7 @@ interface Harness {
   prompts: string[];
   dir: string;
   verifyCalls: () => number;
+  countCalls: () => number;
   run: (opts?: FixerOptions) => ReturnType<typeof runFixer>;
   logText: () => string;
   queue: () => QueueEntry[];
@@ -99,6 +101,10 @@ interface Script {
   /** One edit per Tirion call; may also set stdout. */
   edits?: ((git: FakeGit) => string | void)[];
   verifies?: ExecResult[];
+  /** Successive answers of testCount (undefined = no report); 100 once the list is used up. */
+  counts?: (number | undefined)[];
+  /** Tirion prints no `$` amount. */
+  noCost?: boolean;
   config?: Record<string, unknown>;
   prepare?: (git: FakeGit, dir: string) => void;
 }
@@ -126,6 +132,8 @@ function harness(script: Script): Harness {
   const edits = [...(script.edits ?? [])];
   const verifies = [...(script.verifies ?? [])];
   let verifyCount = 0;
+  let countCount = 0;
+  const counts = [...(script.counts ?? [])];
   const runLog = createRunLog(config.runsDir, 'run-test', () => new Date('2026-03-04T10:00:00Z'), 'fix');
   const deps: FixerDeps = {
     config,
@@ -135,11 +143,15 @@ function harness(script: Script): Harness {
     tirion: async (_wt, prompt): Promise<TirionResult> => {
       prompts.push(prompt);
       const stdout = edits.shift()?.(git) ?? 'ok';
-      return { exitCode: 0, stdout: `${stdout}\n$0.10`, stderr: '', timedOut: false, durationMs: 5 };
+      return { exitCode: 0, stdout: script.noCost === true ? stdout : `${stdout}\n$0.10`, stderr: '', timedOut: false, durationMs: 5 };
     },
     verify: async () => {
       verifyCount++;
       return verifies.shift() ?? ok;
+    },
+    testCount: async () => {
+      countCount++;
+      return counts.length === 0 ? 100 : counts.shift();
     },
   };
   return {
@@ -148,6 +160,7 @@ function harness(script: Script): Harness {
     prompts,
     dir,
     verifyCalls: () => verifyCount,
+    countCalls: () => countCount,
     run: (opts) => runFixer(deps, opts),
     logText: () => readFileSync(runLog.path, 'utf8'),
     queue: () => loadQueue(config.stateDir),
@@ -162,6 +175,17 @@ const edit =
     git.lines = [
       { kind: 'removed', oldLine: line, text: 'a' },
       { kind: 'added', oldLine: line, text: 'b' },
+    ];
+  };
+
+/** A change at `line` whose removed/added text is given. */
+const editText =
+  (file: string, line: number, removed: string, added: string) =>
+  (git: FakeGit): void => {
+    git.files = [file];
+    git.lines = [
+      { kind: 'removed', oldLine: line, text: removed },
+      { kind: 'added', oldLine: line, text: added },
     ];
   };
 
@@ -440,5 +464,95 @@ describe('fixer: resume and idempotency', () => {
     writeFileSync(join(dir, 'fixer.json'), JSON.stringify({ night: '2026-03-03', costUsd: 9, startedUnits: ['x'], units: {} }));
     const s = loadFixerState(dir, '2026-03-04');
     expect(s).toMatchObject({ costUsd: 0, startedUnits: [] });
+  });
+});
+
+const tentry = (key: string, line: number): QueueEntry => ({ ...entry(key, TFILE, line), rule: 'java:S1130' });
+
+describe('fixer: test files', () => {
+  it('a clean change with an identical test count commits; baseline runs mvn once first', async () => {
+    const h = harness({ entries: [tentry('t', 412)], edits: [editText(TFILE, 412, 'import java.io.IOException;', '')] });
+    const s = await h.run();
+    expect(s.done).toBe(1);
+    expect(h.verifyCalls()).toBe(2);
+    expect(h.countCalls()).toBe(2);
+    expect(h.logText()).toContain('"event":"test_baseline"');
+  });
+
+  it('rejects a change touching an assertion line: revert + refused with the reason, no fix-run of mvn', async () => {
+    const h = harness({ entries: [tentry('t', 412)], edits: [editText(TFILE, 412, '    assertEquals(1, x);', '')] });
+    const s = await h.run();
+    expect(s.refused).toBe(1);
+    expect(h.queue()[0]?.status).toBe('refused');
+    expect(h.queue()[0]?.reason).toContain('"assert"');
+    expect(h.git.calls).toContain('revert');
+    expect(h.git.commits).toEqual([]);
+    expect(h.verifyCalls()).toBe(1); // the baseline only
+    expect(h.logText()).toContain('"event":"diff_guard"');
+  });
+
+  it('the same change in a main file is not subject to the assertion rule', async () => {
+    const h = harness({ entries: [entry('k', FILE, 412)], edits: [editText(FILE, 412, '    assertEquals(1, x);', '')] });
+    expect((await h.run()).done).toBe(1);
+    expect(h.countCalls()).toBe(0);
+  });
+
+  it('fewer tests after the fix -> revert + refused "test count dropped"', async () => {
+    const h = harness({
+      entries: [tentry('t', 412)],
+      edits: [editText(TFILE, 412, 'import x;', '')],
+      counts: [100, 99],
+    });
+    const s = await h.run();
+    expect(s.refused).toBe(1);
+    expect(h.queue()[0]?.reason).toContain('test count dropped');
+    expect(h.git.calls).toContain('revert');
+    expect(h.git.commits).toEqual([]);
+  });
+
+  it('a different count (more tests) is refused too', async () => {
+    const h = harness({ entries: [tentry('t', 412)], edits: [editText(TFILE, 412, 'import x;', '')], counts: [100, 101] });
+    await h.run();
+    expect(h.queue()[0]?.reason).toContain('test count changed');
+  });
+
+  it('the baseline is taken once per unit and every later fix is compared with it', async () => {
+    const h = harness({
+      entries: [tentry('a', 412), tentry('b', 386)],
+      edits: [editText(TFILE, 412, 'import x;', ''), editText(TFILE, 386, 'import y;', '')],
+      counts: [100, 100, 98],
+    });
+    const s = await h.run();
+    expect(s).toMatchObject({ done: 1, refused: 1 });
+    expect(h.queue().find((e) => e.key === 'b')?.reason).toContain('test count dropped');
+    expect(h.verifyCalls()).toBe(3);
+  });
+
+  it('no baseline (mvn red before any fix) leaves the issues pending and calls Tirion never', async () => {
+    const h = harness({ entries: [tentry('t', 412)], edits: [editText(TFILE, 412, 'import x;', '')], verifies: [failTest] });
+    const s = await h.run();
+    expect(s).toMatchObject({ done: 0, refused: 0, skipped: 1 });
+    expect(h.prompts).toHaveLength(0);
+    expect(statusOf(h, 't')).toBe('pending');
+    expect(h.logText()).toContain('"event":"unit_skipped"');
+  });
+
+  it('no surefire report after a green fix -> refused, not committed', async () => {
+    const h = harness({ entries: [tentry('t', 412)], edits: [editText(TFILE, 412, 'import x;', '')], counts: [100, undefined] });
+    await h.run();
+    expect(h.queue()[0]?.reason).toBe('test count unavailable');
+    expect(h.git.commits).toEqual([]);
+  });
+});
+
+describe('fixer: unknown cost', () => {
+  it('leaves costUsd unset when Tirion printed no amount, and records it when it did', async () => {
+    const unknown = harness({ entries: [entry('k', FILE, 412)], edits: [edit(FILE, 412)], noCost: true });
+    await unknown.run();
+    expect(unknown.queue()[0]).toMatchObject({ status: 'done' });
+    expect(unknown.queue()[0]?.costUsd).toBeUndefined();
+    const known = harness({ entries: [entry('k', FILE, 412)], edits: [edit(FILE, 412)] });
+    await known.run();
+    expect(known.queue()[0]?.costUsd).toBeCloseTo(0.1);
   });
 });
