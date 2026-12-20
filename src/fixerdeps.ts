@@ -8,7 +8,7 @@ import { buildQueue, loadQueue, mergeQueue, saveQueue } from './agents/scout.js'
 import { verifyUnit } from './agents/verifier.js';
 import type { SonarPrApi, VerifierDeps } from './agents/verifier.js';
 import { loadFixerState, nightKey } from './lib/fixerstate.js';
-import { createGit, createPushOps } from './lib/git.js';
+import { createGit, createPushOps, fileOfKey } from './lib/git.js';
 import { createGh, createGhIssues } from './lib/github.js';
 import { REPORT_LOG_LABEL } from './lib/reportio.js';
 import { formatConsole as formatReportConsole, runReporter } from './agents/reporter.js';
@@ -160,7 +160,7 @@ export function createNightDeps(config: Config, runLog: RunLog, label: string = 
     ...createVerifierDeps(config, runLog, sonar),
     // Sonar feedback: queue the PR's new issues as pending entries and let the Fixer work them on the unit's branch.
     async followUp(file, issues) {
-      const fresh = buildQueue(issues.map((issue) => ({ issue, file, decision: { class: 'SAFE' as const, reason: 'follow-up on SonarQube PR feedback' } })));
+      const fresh = buildQueue(issues.map((issue) => ({ issue, file: fileOfKey(file), decision: { class: 'SAFE' as const, reason: 'follow-up on SonarQube PR feedback' } })));
       saveQueue(config.stateDir, mergeQueue(loadQueue(config.stateDir), fresh));
       const s = await runFixer(fixer, { file });
       return { fixed: s.done, refused: s.refused };
@@ -181,8 +181,8 @@ export function createNightDeps(config: Config, runLog: RunLog, label: string = 
         loadQueue(config.stateDir),
         state.units,
         PHASE_PREFIX[phase],
-        // Files that already have a settled PR are left alone: their branch is not pushed or verified again.
-        phase === 'reserve' ? { rules: RESERVE_RULES, skipSettled: true } : {},
+        // Reserve units have their own key, branch and verdict, independent of the file's main or test unit.
+        phase === 'reserve' ? { rules: RESERVE_RULES } : {},
       );
       savePlan(config.stateDir, plan, phase);
       runLog.log({ step: 'scout', agent: 'scout', event: 'plan_saved', detail: { phase, units: plan.units.length } });

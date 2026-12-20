@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import type { QueueEntry } from './agents/scout.js';
 import { SETTLED } from './lib/fixerstate.js';
 import type { UnitState } from './lib/fixerstate.js';
-import { unitSlug } from './lib/git.js';
+import { unitKey, unitSlug } from './lib/git.js';
+import { isReserveRule } from './agents/diffguard.js';
 
 export interface PlanUnit {
   readonly file: string;
@@ -49,14 +50,16 @@ export function planUnits(
   queue: readonly QueueEntry[],
   units: Readonly<Record<string, UnitState>>,
   pathPrefix = '',
-  filter: { readonly rules?: readonly string[]; readonly skipSettled?: boolean } = {},
+  filter: { readonly rules?: readonly string[] } = {},
 ): Plan {
   const files = new Set<string>();
   for (const e of queue) {
     if (!e.file.startsWith(pathPrefix)) continue;
     if (filter.rules !== undefined && !filter.rules.includes(e.rule)) continue;
-    if (filter.skipSettled === true && isSettled(units, e.file)) continue;
-    if (e.status === 'pending' || (e.status === 'done' && !isSettled(units, e.file))) files.add(e.file);
+    // Reserve entries only belong to the reserve phase; their unit key is separate from the file's main unit.
+    if (filter.rules === undefined && isReserveRule(e.rule)) continue;
+    const key = unitKey(e.file, e.rule);
+    if (e.status === 'pending' || (e.status === 'done' && !isSettled(units, key))) files.add(key);
   }
   const sorted = [...files].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   return { units: sorted.map((file) => ({ file, slug: unitSlug(file) })) };

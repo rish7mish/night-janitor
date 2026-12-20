@@ -17,6 +17,8 @@ import {
 import type { QueueEntry } from '../src/agents/scout.js';
 import { buildTiers } from '../src/config.js';
 import type { SonarIssue } from '../src/lib/sonar.js';
+import { scoutScope } from '../src/agents/scout.js';
+import { reserveTiers } from '../src/config.js';
 
 const P = 'rish7mish_joda-time';
 const tiers = buildTiers(false);
@@ -128,5 +130,29 @@ describe('queue', () => {
     const s = summarize(classifyAll([issue('1', 'java:S1125', MAIN, 1), issue('2', 'java:S1125', MAIN)], cfg, none));
     expect(s.byRule['java:S1125']).toEqual({ SAFE: 1, RISKY: 1, NEVER: 0 });
     expect(s.totals).toEqual({ SAFE: 1, RISKY: 1, NEVER: 0 });
+  });
+});
+
+describe('tier-aware merge', () => {
+  const q = (key: string, rule: string, file: string): QueueEntry => ({ key, rule, file, line: 1, message: 'm', status: 'pending', recheckBeforeFix: true });
+  const main = q('m', 'java:S125', 'src/main/A.java');
+  const test = q('t', 'java:S125', 'src/test/T.java');
+  const res = q('r', 'java:S108', 'src/main/A.java');
+
+  it('a reserve scout pass leaves pending main/test entries untouched, and drops only its own vanished ones', () => {
+    const scope = scoutScope({ ruleTiers: reserveTiers() });
+    expect(mergeQueue([main, test, res], [], scope).map((e) => e.key)).toEqual(['m', 't']);
+    const fresh = q('r2', 'java:S1186', 'src/test/T.java');
+    expect(mergeQueue([main, test, res], [fresh], scope).map((e) => e.key).sort()).toEqual(['m', 'r2', 't']);
+  });
+
+  it('a main pass keeps reserve entries and (tier disabled) test entries; drops its own vanished ones', () => {
+    const scope = scoutScope({ ruleTiers: buildTiers(false) });
+    expect(mergeQueue([main, test, res], [], scope).map((e) => e.key).sort()).toEqual(['r', 't']);
+  });
+
+  it('a test pass with the test tier on drops only vanished test entries', () => {
+    const scope = scoutScope({ ruleTiers: buildTiers(true) });
+    expect(mergeQueue([main, test, res], [], scope).map((e) => e.key)).toEqual(['r']);
   });
 });

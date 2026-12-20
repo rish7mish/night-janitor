@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { assertForkOnly } from '../config.js';
-import { parseDiffU0 } from '../agents/diffguard.js';
+import { isReserveRule, parseDiffU0 } from '../agents/diffguard.js';
 import type { ChangedLine } from '../agents/diffguard.js';
 import type { Exec } from './proc.js';
 
@@ -39,12 +39,27 @@ export function parseRepoSlug(url: string): string {
   return m[1];
 }
 
-/** One worktree per file: path with the Maven source prefix and `.java` dropped, `/` becomes `__`. */
-export function unitSlug(file: string): string {
-  return file
+/**
+ * A unit is a file in one phase's flow. Main and test units are keyed by the file path; reserve units (empty-block
+ * comments) by `reserve:<file>`, so they have their own worktree, branch, PR and verdict in fixer.json.
+ */
+export const RESERVE_PREFIX = 'reserve:';
+export const isReserveKey = (key: string): boolean => key.startsWith(RESERVE_PREFIX);
+export const fileOfKey = (key: string): string => (isReserveKey(key) ? key.slice(RESERVE_PREFIX.length) : key);
+export const unitKey = (file: string, rule: string): string => (isReserveRule(rule) ? `${RESERVE_PREFIX}${file}` : file);
+
+/** One worktree per unit: path with the Maven source prefix and `.java` dropped, `/` becomes `__`. */
+export function unitSlug(key: string): string {
+  const base = fileOfKey(key)
     .replace(/^src\/main\/java\//, '')
     .replace(/\.java$/, '')
     .replace(/[\\/]/g, '__');
+  return isReserveKey(key) ? `reserve__${base}` : base;
+}
+
+/** `janitor/<slug>` for main and test units, `janitor/reserve/<slug>` for reserve units. */
+export function unitBranch(key: string): string {
+  return isReserveKey(key) ? `janitor/reserve/${unitSlug(fileOfKey(key))}` : `janitor/${unitSlug(key)}`;
 }
 
 /** What the Verifier needs for pushing a unit's branch. Never forces. */

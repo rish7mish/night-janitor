@@ -9,7 +9,7 @@ import { loadQueue, saveQueue, updateEntry } from '../src/agents/scout.js';
 import type { QueueEntry } from '../src/agents/scout.js';
 import { loadConfig } from '../src/config.js';
 import { loadFixerState, nightKey } from '../src/lib/fixerstate.js';
-import { unitSlug } from '../src/lib/git.js';
+import { unitKey, unitSlug } from '../src/lib/git.js';
 import type { GitOps } from '../src/lib/git.js';
 import type { ExecResult } from '../src/lib/proc.js';
 import { createRunLog } from '../src/lib/runlog.js';
@@ -34,8 +34,9 @@ class FakeGit implements GitOps {
   async fetchOrigin() {
     this.calls.push('fetch');
   }
-  async ensureWorktree() {
+  async ensureWorktree(spec?: { path: string; branch: string }) {
     this.calls.push('ensure');
+    if (spec !== undefined) this.calls.push(`branch:${spec.branch}`);
   }
   async head() {
     return this.headSha;
@@ -123,8 +124,9 @@ function harness(script: Script): Harness {
     ...script.config,
   };
   saveQueue(config.stateDir, script.entries);
-  for (const file of new Set(script.entries.map((e) => e.file))) {
-    const path = join(resolve(config.worktreesDir, unitSlug(file)), file);
+  for (const e of script.entries) {
+    const file = e.file;
+    const path = join(resolve(config.worktreesDir, unitSlug(unitKey(file, e.rule))), file);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, Array.from({ length: 600 }, (_, i) => `line ${i + 1} ${MARKER}`).join('\n'));
   }
@@ -674,6 +676,18 @@ describe('fixer: reserve phase (document empty blocks)', () => {
     expect(h.queue()[0]?.reason).toContain('only added comment lines');
     expect(h.git.calls).toContain('revert');
     expect(h.verifyCalls()).toBe(0);
+  });
+
+  it('a reserve unit has its own key, branch and state, separate from the same file\'s main unit', async () => {
+    const h = harness({ entries: [entry('m', FILE, 500), reserve('r', FILE, 412)], edits: [edit(FILE, 500), comment(FILE, 412)] });
+    for (const key of [FILE, `reserve:${FILE}`]) await h.run({ file: key });
+    expect(h.git.calls).toContain('branch:janitor/org__joda__time__Partial');
+    expect(h.git.calls).toContain('branch:janitor/reserve/org__joda__time__Partial');
+    const state = loadFixerState(join(h.dir, 'state'), nightKey(new Date('2026-03-04T20:00:00Z')));
+    expect(Object.keys(state.units).sort()).toEqual([FILE, `reserve:${FILE}`].sort());
+    expect(state.startedUnits.sort()).toEqual([FILE, `reserve:${FILE}`].sort());
+    expect(statusOf(h, 'm')).toBe('done');
+    expect(statusOf(h, 'r')).toBe('done');
   });
 
   it('test files keep the test-count guard', async () => {

@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { Config, RuleTier } from '../config.js';
 import type { RunLog } from '../lib/runlog.js';
 import type { SonarIssue } from '../lib/sonar.js';
+import { unitKey } from '../lib/git.js';
 
 export type Classification = 'SAFE' | 'RISKY' | 'NEVER';
 /** 'already-resolved' = the Fixer re-checked and the issue was gone; this is not a failure. */
@@ -113,6 +114,11 @@ function compareEntries(a: QueueEntry, b: QueueEntry): number {
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
 
+/** Entries this pass can see: rule and path match an enabled tier. Pending entries of other tiers are not its business. */
+export function scoutScope(config: Pick<Config, 'ruleTiers'>): (e: QueueEntry) => boolean {
+  return (e) => config.ruleTiers.some((t) => t.enabled && t.rules.includes(e.rule) && e.file.startsWith(t.pathPrefix));
+}
+
 /** SAFE issues only, sorted by file, then line descending (bottom-up), then key. */
 export function buildQueue(classified: readonly ClassifiedIssue[]): QueueEntry[] {
   const entries: QueueEntry[] = [];
@@ -136,13 +142,40 @@ export function buildQueue(classified: readonly ClassifiedIssue[]): QueueEntry[]
  * done/refused entries are kept untouched and never re-queued; pending entries
  * no longer reported open are dropped. Idempotent: merge(merge(a,b),b) == merge(a,b).
  */
-export function mergeQueue(existing: readonly QueueEntry[], fresh: readonly QueueEntry[]): QueueEntry[] {
+export function mergeQueue(
+  existing: readonly QueueEntry[],
+  fresh: readonly QueueEntry[],
+  /** Which entries this scout pass covers; pending entries outside it are kept untouched. Default: all. */
+  inScope: (e: QueueEntry) => boolean = () => true,
+): QueueEntry[] {
   const closed = new Map(existing.filter((e) => e.status !== 'pending').map((e) => [e.key, e]));
+  for (const e of existing) {
+    if (e.status === 'pending' && !inScope(e)) closed.set(e.key, e);
+  }
   const merged = new Map<string, QueueEntry>(closed);
   for (const entry of fresh) {
     if (!closed.has(entry.key)) merged.set(entry.key, entry);
   }
   return [...merged.values()].sort(compareEntries);
+}
+
+export interface KeyedUnit extends WorkUnit {
+  /** Unit key: the file path, or `reserve:<file>` for empty-block entries (see lib/git.ts). */
+  readonly key: string;
+}
+
+/** Pending entries grouped into units: one per (file, reserve or not), sorted by key. */
+export function groupByUnit(entries: readonly QueueEntry[]): KeyedUnit[] {
+  const units = new Map<string, QueueEntry[]>();
+  for (const e of entries.filter((x) => x.status === 'pending')) {
+    const k = unitKey(e.file, e.rule);
+    const list = units.get(k) ?? [];
+    list.push(e);
+    units.set(k, list);
+  }
+  return [...units.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([key, list]) => ({ key, file: list[0]?.file ?? key, entries: [...list].sort(compareEntries) }));
 }
 
 export function groupByFile(entries: readonly QueueEntry[]): WorkUnit[] {
@@ -229,7 +262,7 @@ export async function runScout(config: Config, deps: ScoutDeps): Promise<ScoutRe
       detail: { rule: c.issue.rule, file: c.file, line: c.issue.line ?? null, ...c.decision },
     });
   }
-  const queue = mergeQueue(loadQueue(config.stateDir), buildQueue(classified));
+  const queue = mergeQueue(loadQueue(config.stateDir), buildQueue(classified), scoutScope(config));
   saveQueue(config.stateDir, queue);
   const units = groupByFile(queue);
   const summary = summarize(classified);

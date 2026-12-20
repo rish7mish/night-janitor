@@ -7,6 +7,7 @@ import { nightKey, saveFixerState } from '../src/lib/fixerstate.js';
 import { createRunLog } from '../src/lib/runlog.js';
 import { PHASE_PREFIX, loadPlan, planUnits, remainingPlan, savePlan } from '../src/plan.js';
 import type { Phase } from '../src/plan.js';
+import { unitBranch } from '../src/lib/git.js';
 import type { QueueEntry } from '../src/agents/scout.js';
 import { buildUnitsWorkflow, maxSuperstepsFor, runNight, runUnits } from '../src/workflow.js';
 import type { NightDeps, UnitsDeps } from '../src/workflow.js';
@@ -361,10 +362,26 @@ describe('night: main phase then test phase', () => {
 });
 
 describe('reserve plan filter', () => {
-  it('plans only reserve rules and skips files whose unit is already settled', () => {
-    const e = (key: string, file: string, rule: string): QueueEntry => ({ ...entry(key, file, 'pending'), rule });
+  const e = (key: string, file: string, rule: string): QueueEntry => ({ ...entry(key, file, 'pending'), rule });
+  const RULES = ['java:S108', 'java:S1186'];
+
+  it('a test file verified in phase 2 with pending S108 issues gets its own reserve unit and branch', () => {
+    const X = 'src/test/java/X.java';
+    const q = [e('1', X, 'java:S125'), e('2', X, 'java:S108')];
+    const units = { [X]: { branch: 'janitor/X', status: 'verified' as const } };
+    const plan = planUnits(q, units, 'src/', { rules: RULES });
+    expect(plan.units).toEqual([{ file: `reserve:${X}`, slug: 'reserve__src__test__java__X' }]);
+    expect(unitBranch(plan.units[0]?.file ?? '')).toBe('janitor/reserve/src__test__java__X');
+    expect(unitBranch(X)).toBe('janitor/src__test__java__X');
+    // a settled reserve unit with only done entries is skipped, and main/test plans never contain reserve entries
+    const doneQ = [{ ...e('2', X, 'java:S108'), status: 'done' as const }];
+    expect(planUnits(doneQ, { [`reserve:${X}`]: { branch: 'r', status: 'verified' as const } }, 'src/', { rules: RULES }).units).toEqual([]);
+    expect(planUnits(q, {}, 'src/test/').units.map((u) => u.file)).toEqual([X]);
+    expect(planUnits([e('2', X, 'java:S108')], {}, 'src/test/').units).toEqual([]);
+  });
+
+  it('plans only reserve rules', () => {
     const q = [e('1', A, 'java:S108'), e('2', B, 'java:S1186'), e('3', 'src/test/java/X.java', 'java:S125')];
-    const units = { [B]: { branch: 'x', status: 'verified' as const } };
-    expect(planUnits(q, units, 'src/', { rules: ['java:S108', 'java:S1186'], skipSettled: true }).units.map((u) => u.file)).toEqual([A]);
+    expect(planUnits(q, {}, 'src/', { rules: RULES }).units.map((u) => u.file)).toEqual([`reserve:${A}`, `reserve:${B}`]);
   });
 });

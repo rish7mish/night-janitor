@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Config } from '../config.js';
-import { unitSlug } from '../lib/git.js';
+import { unitBranch, unitKey, unitSlug } from '../lib/git.js';
 import type { GitOps } from '../lib/git.js';
 import { loadFixerState, nightKey, saveFixerState } from '../lib/fixerstate.js';
 import type { FixerState } from '../lib/fixerstate.js';
@@ -10,8 +10,10 @@ import type { RunLog } from '../lib/runlog.js';
 import { buildPrompt, parseCost, saysNotPresent } from '../lib/tirion.js';
 import type { TirionRunner } from '../lib/tirion.js';
 import { checkDiff, isTestFile } from './diffguard.js';
-import { groupByFile, loadQueue, updateEntry } from './scout.js';
-import type { QueueEntry, WorkUnit } from './scout.js';
+import { groupByUnit, loadQueue, updateEntry } from './scout.js';
+import type { KeyedUnit, QueueEntry } from './scout.js';
+
+type WorkUnit = KeyedUnit;
 
 export interface FixerDeps {
   readonly config: Config;
@@ -111,9 +113,9 @@ function save(run: RunCtx): void {
   saveFixerState(run.deps.config.stateDir, run.state);
 }
 
-function unitPaths(config: Config, file: string): { slug: string; wt: string; branch: string } {
-  const slug = unitSlug(file);
-  return { slug, wt: resolve(config.worktreesDir, slug), branch: `janitor/${slug}` };
+function unitPaths(config: Config, key: string): { slug: string; wt: string; branch: string } {
+  const slug = unitSlug(key);
+  return { slug, wt: resolve(config.worktreesDir, slug), branch: unitBranch(key) };
 }
 
 /**
@@ -122,9 +124,9 @@ function unitPaths(config: Config, file: string): { slug: string; wt: string; br
  */
 async function prepareUnit(run: RunCtx, unit: WorkUnit): Promise<string> {
   const { git, config } = run.deps;
-  const { wt, branch } = unitPaths(config, unit.file);
+  const { wt, branch } = unitPaths(config, unit.key);
   await git.ensureWorktree({ path: wt, branch });
-  const unitState = (run.state.units[unit.file] ??= { branch });
+  const unitState = (run.state.units[unit.key] ??= { branch });
   await checkStateMismatch(run, unit, wt);
   const head = await git.head(wt);
   if (head !== unitState.lastCommit) await adoptUnrecordedCommit(run, unit, wt, head);
@@ -141,13 +143,13 @@ async function prepareUnit(run: RunCtx, unit: WorkUnit): Promise<string> {
  */
 async function checkStateMismatch(run: RunCtx, unit: WorkUnit, wt: string): Promise<void> {
   const { git, config } = run.deps;
-  const unitState = run.state.units[unit.file];
+  const unitState = run.state.units[unit.key];
   const recorded = unitState?.lastCommit;
   if (unitState === undefined || recorded === undefined) return;
   if (await git.isAncestor(wt, recorded)) return;
   const orphaned: string[] = [];
   for (const e of loadQueue(config.stateDir)) {
-    if (e.file !== unit.file || e.status !== 'done' || e.commit === undefined) continue;
+    if (unitKey(e.file, e.rule) !== unit.key || e.status !== 'done' || e.commit === undefined) continue;
     if (await git.isAncestor(wt, e.commit)) continue;
     updateEntry(config.stateDir, e.key, { status: 'pending' });
     orphaned.push(e.key);
@@ -161,7 +163,7 @@ async function adoptUnrecordedCommit(run: RunCtx, unit: WorkUnit, wt: string, he
   const message = await run.deps.git.headMessage(wt);
   const hit = unit.entries.find((e) => message.includes(`[${e.key}]`));
   if (hit === undefined) return;
-  const unitState = run.state.units[unit.file];
+  const unitState = run.state.units[unit.key];
   if (unitState === undefined) return;
   unitState.lastCommit = head;
   save(run);
@@ -221,7 +223,7 @@ async function attemptFix(run: RunCtx, wt: string, entry: QueueEntry, failure: s
 /** Test files only: the tests run after a fix must equal the baseline. Returns the refusal reason, if any. */
 async function testCountProblem(run: RunCtx, wt: string, entry: QueueEntry, startedMs: number): Promise<string | undefined> {
   if (!isTestFile(entry.file)) return undefined;
-  const baseline = run.baselines.get(entry.file);
+  const baseline = run.baselines.get(unitKey(entry.file, entry.rule));
   const count = await run.deps.testCount(wt, startedMs - 1000);
   emit(run, 'test_count', { baseline: baseline ?? null, count: count ?? null }, entry.key);
   if (baseline === undefined || count === undefined) return 'test count unavailable';
@@ -298,7 +300,7 @@ function recordOutcome(run: RunCtx, unit: WorkUnit, entry: QueueEntry, result: A
   }
   const base = { durationMs: Date.now() - startedMs, costUsd: Number((run.state.costUsd - costBefore).toFixed(4)) };
   if (result.kind === 'committed') {
-    const unitState = run.state.units[unit.file];
+    const unitState = run.state.units[unit.key];
     if (unitState !== undefined) unitState.lastCommit = result.sha;
     save(run);
     const cost = run.costUnknown ? {} : { costUsd: base.costUsd };
@@ -329,19 +331,19 @@ async function fixIssue(run: RunCtx, unit: WorkUnit, wt: string, entry: QueueEnt
 /** Returns a StopReason when the unit was cut short. */
 async function processUnit(run: RunCtx, unit: WorkUnit): Promise<StopReason | undefined> {
   const { config } = run.deps;
-  const isNew = !run.state.startedUnits.includes(unit.file);
+  const isNew = !run.state.startedUnits.includes(unit.key);
   const early = limitStop(run, isNew);
   if (early !== undefined) return early;
   if (isNew) {
-    run.state.startedUnits.push(unit.file);
+    run.state.startedUnits.push(unit.key);
     save(run);
   }
   const wt = await prepareUnit(run, unit);
   emit(run, 'unit_start', { file: unit.file, issues: unit.entries.length });
   // prepareUnit may have requeued orphaned entries (state_mismatch); re-read the unit from the queue.
-  const entries = groupByFile(loadQueue(config.stateDir)).find((u) => u.file === unit.file)?.entries ?? unit.entries;
+  const entries = groupByUnit(loadQueue(config.stateDir)).find((u) => u.key === unit.key)?.entries ?? unit.entries;
   const pending = entries.filter((e) => isPending(config.stateDir, e.key));
-  if (isTestFile(unit.file) && pending.length > 0 && !(await recordBaseline(run, wt, unit.file))) {
+  if (isTestFile(unit.file) && pending.length > 0 && !(await recordBaseline(run, wt, unit.key))) {
     // No trustworthy test count: leave the issues pending for another night instead of burning them.
     run.summary.skipped += pending.length;
     emit(run, 'unit_skipped', { file: unit.file, reason: 'test baseline unavailable (mvn failed or no surefire reports)' });
@@ -374,7 +376,7 @@ export async function runFixer(deps: FixerDeps, opts: FixerOptions = {}): Promis
   const state = loadFixerState(config.stateDir, nightKey((deps.now ?? (() => new Date()))()));
   const summary: FixerSummary = { done: 0, alreadyResolved: 0, refused: 0, skipped: 0, costUsd: state.costUsd };
   const run: RunCtx = { deps, state, summary, baselines: new Map(), remaining: opts.limit ?? Number.POSITIVE_INFINITY, costUnknown: false };
-  const units = groupByFile(loadQueue(config.stateDir)).filter((u) => opts.file === undefined || u.file === opts.file);
+  const units = groupByUnit(loadQueue(config.stateDir)).filter((u) => opts.file === undefined || u.key === opts.file);
   emit(run, 'fixer_start', { units: units.length, file: opts.file ?? null, limit: opts.limit ?? null });
   for (const unit of units) {
     const stop = await processUnit(run, unit);
