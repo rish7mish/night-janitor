@@ -3,8 +3,10 @@
  *
  * Two workflows:
  *  - scout: one tool step that fetches and classifies issues, merges the queue and writes state/plan.json.
- *  - units: a generated linear graph with one fix step and one verify step per file unit, then a
- *    reporter stub. Omega checkpoints after each superstep, so a kill resumes at the interrupted unit.
+ *  - units: a generated linear graph with one fix step and one verify step per file unit. Omega
+ *    checkpoints after each superstep, so a kill resumes at the interrupted unit. The Reporter is not a
+ *    graph node: runNight calls it once, after every phase, whatever the outcome.
+ *   
  *    The graph is always built from the frozen plan.json, never from the live queue, because Omega
  *    refuses to resume under a different graph.
  *
@@ -47,6 +49,11 @@ export interface UnitsDeps {
 export interface NightDeps extends UnitsDeps {
   /** Runs the Scout (test tier enabled for phase 'test'), merges the queue and writes plan.json / plan-test.json. */
   scoutAndPlan(phase: Phase): Promise<StepOutput>;
+  /**
+   * Writes and publishes the morning report for a night key. Absent for rehearsals (a label other than
+   * "night"), which must never overwrite the official night's report.
+   */
+  report?(night: string): Promise<void>;
 }
 
 interface RunStatus {
@@ -74,18 +81,6 @@ function unitTool(name: string, description: string, run: (file: string) => Prom
   return tool({ name, description, inputSchema: { file: 'string' }, execute: async (input) => run(fileArg(input)) });
 }
 
-function reporterStub(runLog: RunLog) {
-  return tool({
-    name: 'reporter',
-    description: 'Reporter (stub: not implemented yet)',
-    inputSchema: { agent: 'string' },
-    execute: async () => {
-      runLog.log({ step: 'reporter', agent: 'reporter', event: 'not_implemented', detail: 'stub node, passes through' });
-      return { agent: 'reporter', implemented: false };
-    },
-  });
-}
-
 export function buildScoutWorkflow() {
   return defineWorkflow({
     id: 'night-janitor-scout',
@@ -101,8 +96,8 @@ export function buildUnitsWorkflow(plan: Plan, phase: Phase = 'main') {
     steps.push(toolStep(`fix_${u.slug}`, 'fix_unit', { arguments: { file: u.file } }));
     steps.push(toolStep(`verify_${u.slug}`, 'verify_unit', { arguments: { file: u.file } }));
   }
-  steps.push(toolStep('reporter', 'reporter', { arguments: { agent: 'reporter' } }));
-  steps.push(outputStep('final', { inputFrom: 'nodes.reporter.content' }));
+  const lastId = plan.units.length === 0 ? 'input' : `verify_${plan.units[plan.units.length - 1]?.slug ?? ''}`;
+  steps.push(outputStep('final', { inputFrom: `nodes.${lastId}.content` }));
   const id = phase === 'main' ? 'night-janitor-units' : `night-janitor-units-${phase}`;
   return defineWorkflow({ id, name: `Night Janitor: fix and verify each file unit (${phase})`, steps }).workflow;
 }
@@ -150,7 +145,7 @@ function eventHandler(deps: UnitsDeps, saveCheckpoints: boolean, phase: Phase) {
 }
 
 /**
- * After the window closes the graph still runs to the Reporter, but every step of a unit that was not
+ * After the window closes the graph still runs to its end, but every step of a unit that was not
  * started is skipped; a unit that already started is finished, including its verify step.
  */
 function unitsRunner(deps: UnitsDeps, phase: Phase): Runner {
@@ -181,7 +176,6 @@ function unitsRunner(deps: UnitsDeps, phase: Phase): Runner {
   const tools = new ToolRegistry();
   tools.register(unitTool('fix_unit', 'Fix one file unit: Tirion fixes, mvn verifies, commits locally', fix));
   tools.register(unitTool('verify_unit', 'Push the unit branch, open a draft PR, wait for SonarQube', verify));
-  tools.register(reporterStub(deps.runLog));
   const runtime = new OmegaRuntime({ tools, providers: new ProviderRegistry() });
   return new AgentWorkflowRunner({ runtime, agents: [], onEvent: eventHandler(deps, true, phase) });
 }
@@ -242,7 +236,24 @@ async function runScoutWorkflow(deps: NightDeps, phase: Phase): Promise<void> {
   if (result.status !== 'succeeded') throw new Error(`scout workflow ${result.status}`);
 }
 
+/** Runs both phases, then the Reporter once. A Reporter failure is logged and never changes the night's status. */
 export async function runNight(deps: NightDeps): Promise<string> {
+  const night = nightKey(nowOf(deps));
+  try {
+    return await runPhases(deps);
+  } finally {
+    if (deps.report !== undefined) {
+      try {
+        await deps.report(night);
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        deps.runLog.log({ step: 'night', agent: 'workflow', event: 'report_failed', detail: { night, error } });
+      }
+    }
+  }
+}
+
+async function runPhases(deps: NightDeps): Promise<string> {
   const { config, runLog } = deps;
   mkdirSync(config.stateDir, { recursive: true });
   if (existsSync(config.stopFile)) {

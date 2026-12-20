@@ -88,6 +88,8 @@ interface Harness {
   deps: FixerDeps;
   git: FakeGit;
   prompts: string[];
+  /** Model passed to Tirion on each call. */
+  models: (string | undefined)[];
   dir: string;
   verifyCalls: () => number;
   countCalls: () => number;
@@ -129,6 +131,7 @@ function harness(script: Script): Harness {
   const git = new FakeGit();
   script.prepare?.(git, dir);
   const prompts: string[] = [];
+  const models: (string | undefined)[] = [];
   const edits = [...(script.edits ?? [])];
   const verifies = [...(script.verifies ?? [])];
   let verifyCount = 0;
@@ -140,8 +143,9 @@ function harness(script: Script): Harness {
     runLog,
     git,
     now: () => new Date('2026-03-04T20:00:00Z'),
-    tirion: async (_wt, prompt): Promise<TirionResult> => {
+    tirion: async (_wt, prompt, opts): Promise<TirionResult> => {
       prompts.push(prompt);
+      models.push(opts?.model);
       const stdout = edits.shift()?.(git) ?? 'ok';
       return { exitCode: 0, stdout: script.noCost === true ? stdout : `${stdout}\n$0.10`, stderr: '', timedOut: false, durationMs: 5 };
     },
@@ -158,6 +162,7 @@ function harness(script: Script): Harness {
     deps,
     git,
     prompts,
+    models,
     dir,
     verifyCalls: () => verifyCount,
     countCalls: () => countCount,
@@ -542,6 +547,50 @@ describe('fixer: test files', () => {
     await h.run();
     expect(h.queue()[0]?.reason).toBe('test count unavailable');
     expect(h.git.commits).toEqual([]);
+  });
+});
+
+describe('fixer: model per attempt', () => {
+  const modelsOf = (logText: string) =>
+    logText
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { event: string; detail: Record<string, unknown> })
+      .filter((e) => e.event === 'tirion')
+      .map((e) => e.detail['model']);
+
+  it('first attempt uses the main model, the retry after a failed mvn test uses the retry model, both are logged', async () => {
+    const h = harness({
+      entries: [entry('k', FILE, 412)],
+      edits: [edit(FILE, 412), edit(FILE, 412)],
+      verifies: [failTest, ok],
+      config: { tirionModel: 'haiku', tirionRetryModel: 'sonnet' },
+    });
+    expect((await h.run()).done).toBe(1);
+    expect(h.models).toEqual(['haiku', 'sonnet']);
+    expect(modelsOf(h.logText())).toEqual(['haiku', 'sonnet']);
+  });
+
+  it('the retry model defaults to the main model', async () => {
+    const cfg = loadConfig({ FIXER_TIRION_MODEL: 'haiku' });
+    expect(cfg.tirionRetryModel).toBe('haiku');
+    const h = harness({
+      entries: [entry('k', FILE, 412)],
+      edits: [edit(FILE, 412), edit(FILE, 412)],
+      verifies: [failTest, ok],
+      config: { tirionModel: cfg.tirionModel, tirionRetryModel: cfg.tirionRetryModel },
+    });
+    await h.run();
+    expect(h.models).toEqual(['haiku', 'haiku']);
+  });
+
+  it('logs the provider profile only when one is configured', async () => {
+    const none = harness({ entries: [entry('k', FILE, 412)], edits: [edit(FILE, 412)] });
+    await none.run();
+    expect(none.logText()).not.toContain('"profile"');
+    const set = harness({ entries: [entry('k', FILE, 412)], edits: [edit(FILE, 412)], config: { tirionProviderProfile: 'night-key' } });
+    await set.run();
+    expect(set.logText()).toContain('"profile":"night-key"');
   });
 });
 

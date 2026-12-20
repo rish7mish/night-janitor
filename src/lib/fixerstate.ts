@@ -48,6 +48,17 @@ export function loadFixerState(stateDir: string, night: string): FixerState {
   return saved.night === night ? saved : freshState(night, saved.units);
 }
 
+/** Adds spend to the saved state when it belongs to `night` (an old night's file is never touched). */
+export function addCostToState(stateDir: string, night: string, usd: number): boolean {
+  const path = join(stateDir, 'fixer.json');
+  if (!existsSync(path)) return false;
+  const saved = JSON.parse(readFileSync(path, 'utf8')) as FixerState;
+  if (saved.night !== night) return false;
+  saved.costUsd += usd;
+  saveFixerState(stateDir, saved);
+  return true;
+}
+
 /** Atomic write: temp file then rename. */
 export function saveFixerState(stateDir: string, state: FixerState): void {
   mkdirSync(stateDir, { recursive: true });

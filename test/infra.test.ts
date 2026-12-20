@@ -23,8 +23,16 @@ describe('config', () => {
     const c = loadConfig({});
     expect(c.ruleTiers.find((t) => t.name === 'test')?.enabled).toBe(false);
     expect(c.maxPrsPerNight).toBe(150);
-    expect(c.maxCostUsd).toBe(10);
+    expect(c.maxCostUsd).toBe(15);
     expect(c.lastUnitStart).toBe('06:30');
+  });
+  it('retry model defaults to the main model; provider profile is optional', () => {
+    const d = loadConfig({});
+    expect(d.tirionRetryModel).toBe(d.tirionModel);
+    expect(d.tirionProviderProfile).toBe('');
+    const c = loadConfig({ FIXER_TIRION_MODEL: 'haiku', FIXER_TIRION_RETRY_MODEL: 'sonnet', FIXER_TIRION_PROVIDER_PROFILE: 'night' });
+    expect([c.tirionModel, c.tirionRetryModel, c.tirionProviderProfile]).toEqual(['haiku', 'sonnet', 'night']);
+    expect(loadConfig({ FIXER_TIRION_MODEL: 'haiku' }).tirionRetryModel).toBe('haiku');
   });
   it('NIGHT_LAST_UNIT_START must be HH:MM', () => {
     expect(loadConfig({ NIGHT_LAST_UNIT_START: '5:45' }).lastUnitStart).toBe('5:45');

@@ -8,19 +8,24 @@ import type { ScoutResult, Summary } from './agents/scout.js';
 import { runFixer } from './agents/fixer.js';
 import type { FixerSummary } from './agents/fixer.js';
 import { verifyUnit } from './agents/verifier.js';
-import { createFixerDeps, createNightDeps, createVerifierDeps, requireSonar } from './fixerdeps.js';
-import { parseFixArgs } from './lib/args.js';
+import { createFixerDeps, createNightDeps, createReporterDeps, createVerifierDeps, requireSonar } from './fixerdeps.js';
+import { runReporter, formatConsole } from './agents/reporter.js';
+import { nightKey } from './lib/fixerstate.js';
+import { parseFixArgs, parseNightArgs, parseReportArgs } from './lib/args.js';
 import { createRunLog } from './lib/runlog.js';
 import type { RunLog, RunLogKind } from './lib/runlog.js';
 import { runNight } from './workflow.js';
 
-function logKind(command: string | undefined): RunLogKind {
+/** `night` logs to runs/<date>-<label>.jsonl (default label "night"); only that default feeds the morning report. */
+function logKind(command: string | undefined, argv: readonly string[]): RunLogKind {
   if (command === 'scout') return 'scout-dryrun';
-  return command === 'fix' ? 'fix' : 'night';
+  if (command === 'fix') return 'fix';
+  if (command === 'report') return 'report';
+  return command === 'night' ? parseNightArgs(argv).label : 'night';
 }
 
-function makeRunLog(config: Config, command: string | undefined) {
-  return createRunLog(config.runsDir, randomUUID(), () => new Date(), logKind(command));
+function makeRunLog(config: Config, command: string | undefined, argv: readonly string[]) {
+  return createRunLog(config.runsDir, randomUUID(), () => new Date(), logKind(command, argv));
 }
 
 function printFixer(s: FixerSummary): void {
@@ -68,7 +73,7 @@ async function main(): Promise<void> {
   if (existsSync('.env')) loadEnvFile('.env');
   const config = loadConfig();
   const command = process.argv[2];
-  const runLog = makeRunLog(config, command);
+  const runLog = makeRunLog(config, command, process.argv.slice(3));
   if (command === 'scout') {
     const sonar = requireSonar(config);
     const result = await runScout(config, {
@@ -79,9 +84,14 @@ async function main(): Promise<void> {
   } else if (command === 'fix') {
     await runFixCommand(config, runLog, process.argv.slice(3));
   } else if (command === 'night') {
-    console.log(`night: ${await runNight(createNightDeps(config, runLog))}`);
+    const { label } = parseNightArgs(process.argv.slice(3));
+    console.log(`night (${label}): ${await runNight(createNightDeps(config, runLog, label))}`);
+  } else if (command === 'report') {
+    const args = parseReportArgs(process.argv.slice(3));
+    const deps = createReporterDeps(config, runLog, { intro: !args.noIntro, issue: !args.noIssue });
+    console.log(formatConsole(await runReporter(deps, args.date ?? nightKey(new Date()))));
   } else {
-    throw new Error('usage: index.ts <scout|fix|night>');
+    throw new Error('usage: index.ts <scout|fix|night [--label <name>]|report [--date YYYY-MM-DD] [--no-issue] [--no-intro]>');
   }
 }
 

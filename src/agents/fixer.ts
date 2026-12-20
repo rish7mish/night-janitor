@@ -177,9 +177,13 @@ async function attemptFix(run: RunCtx, wt: string, entry: QueueEntry, failure: s
   const snippet = readSnippet(join(wt, entry.file), entry.line);
   if (snippet === undefined) return { kind: 'refused', reason: 'target file not found in worktree' };
 
-  const t = await tirion(wt, buildPrompt({ ...entry, snippet, failure }));
+  // First attempt: the main model; the retry after a failed `mvn test`: the retry model (default: the same).
+  const { config } = run.deps;
+  const model = attempt === 1 ? config.tirionModel : config.tirionRetryModel;
+  const t = await tirion(wt, buildPrompt({ ...entry, snippet, failure }), { model });
   const cost = addCost(run, t.stdout, t.stderr, entry.key);
-  emit(run, 'tirion', { attempt, durationMs: t.durationMs, exitCode: t.exitCode, timedOut: t.timedOut, costUsd: cost }, entry.key);
+  const profile = config.tirionProviderProfile === '' ? {} : { profile: config.tirionProviderProfile };
+  emit(run, 'tirion', { attempt, model, ...profile, durationMs: t.durationMs, exitCode: t.exitCode, timedOut: t.timedOut, costUsd: cost }, entry.key);
   if (t.timedOut || t.exitCode !== 0) {
     await git.revert(wt);
     return { kind: 'refused', reason: t.timedOut ? 'tirion timed out' : `tirion exited with ${t.exitCode}` };

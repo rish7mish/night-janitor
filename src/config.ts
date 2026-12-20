@@ -31,6 +31,10 @@ export interface Config {
   readonly gitEmail: string;
   readonly tirionBin: string;
   readonly tirionModel: string;
+  /** Model for the retry after a test failure; defaults to tirionModel. */
+  readonly tirionRetryModel: string;
+  /** Saved Tirion provider profile (separate API-key profile for the night run); '' = Tirion's own default. */
+  readonly tirionProviderProfile: string;
   readonly tirionTimeoutMs: number;
   readonly mvnTimeoutMs: number;
 }
@@ -78,6 +82,7 @@ export function buildTiers(testTierEnabled: boolean): readonly RuleTier[] {
 export function loadConfig(env: Env = process.env): Config {
   const forkRepo = FORK_REPO;
   assertForkOnly(env['GITHUB_REPO'] ?? forkRepo);
+  const tirionModel = env['FIXER_TIRION_MODEL'] || 'sonnet';
   return Object.freeze({
     sonarToken: env['SONAR_TOKEN'] ?? '',
     sonarProject: env['SONAR_PROJECT'] ?? 'rish7mish_joda-time',
@@ -87,7 +92,7 @@ export function loadConfig(env: Env = process.env): Config {
     ruleTiers: buildTiers(env['ENABLE_TEST_TIER'] === 'true'),
     maxPrsPerNight: positiveNumber(env['MAX_PRS_PER_NIGHT'], 150, 'MAX_PRS_PER_NIGHT'),
     lastUnitStart: clockTime(env['NIGHT_LAST_UNIT_START'], '06:30', 'NIGHT_LAST_UNIT_START'),
-    maxCostUsd: positiveNumber(env['MAX_COST_USD'], 10, 'MAX_COST_USD'),
+    maxCostUsd: positiveNumber(env['MAX_COST_USD'], 15, 'MAX_COST_USD'),
     stopFile: env['STOP_FILE'] ?? './STOP',
     stateDir: env['STATE_DIR'] ?? 'state',
     runsDir: env['RUNS_DIR'] ?? 'runs',
@@ -97,7 +102,9 @@ export function loadConfig(env: Env = process.env): Config {
     gitName: env['JANITOR_GIT_NAME'] ?? 'Night Janitor',
     gitEmail: env['JANITOR_GIT_EMAIL'] ?? '159567093+rish7mish@users.noreply.github.com',
     tirionBin: env['FIXER_TIRION_BIN'] ?? 'tirion',
-    tirionModel: env['FIXER_TIRION_MODEL'] ?? 'sonnet',
+    tirionModel,
+    tirionRetryModel: env['FIXER_TIRION_RETRY_MODEL'] || tirionModel,
+    tirionProviderProfile: env['FIXER_TIRION_PROVIDER_PROFILE'] ?? '',
     tirionTimeoutMs: positiveNumber(env['FIXER_TIRION_TIMEOUT_MS'], 180_000, 'FIXER_TIRION_TIMEOUT_MS'),
     mvnTimeoutMs: positiveNumber(env['FIXER_MVN_TIMEOUT_MS'], 600_000, 'FIXER_MVN_TIMEOUT_MS'),
   });

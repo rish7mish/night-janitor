@@ -70,7 +70,7 @@ describe('plan', () => {
   it('builds one fix and one verify step per unit', () => {
     const wf = buildUnitsWorkflow(planUnits([entry('a', A, 'pending'), entry('b', B, 'pending')], {}));
     const ids = wf.nodes.map((n: { id: string }) => n.id);
-    expect(ids).toEqual(['input', 'fix_A', 'verify_A', 'fix_B', 'verify_B', 'reporter', 'final']);
+    expect(ids).toEqual(['input', 'fix_A', 'verify_A', 'fix_B', 'verify_B', 'final']);
   });
 });
 
@@ -134,7 +134,7 @@ describe('time window', () => {
     const names = s.events().map((e) => e.event);
     expect(names.filter((n) => n === 'window_closed')).toHaveLength(1);
     expect(s.events().filter((e) => e.event === 'unit_skipped').map((e) => e.detail['file'])).toEqual([B, B]);
-    expect(names).toContain('not_implemented'); // the Reporter stub ran
+    expect(names).toContain('omega_finished'); // the graph still ran to its end
   });
 
   it('an open window skips nothing', async () => {
@@ -211,6 +211,42 @@ describe('night: main phase then test phase', () => {
     const names = s.events().map((e) => e.event);
     expect(names).toContain('window_closed');
     expect(s.events().filter((e) => e.event === 'phase_start')).toHaveLength(1);
+  });
+
+  it('calls the Reporter once, after both phases, with the night key', async () => {
+    const s = night();
+    const reported: string[] = [];
+    const order: string[] = [];
+    const deps: NightDeps = {
+      ...s.deps,
+      async fixUnit(file) {
+        order.push(`fix:${file}`);
+        return s.deps.fixUnit(file);
+      },
+      async report(n) {
+        order.push('report');
+        reported.push(n);
+      },
+    };
+    await runNight(deps);
+    expect(reported).toEqual([nightKey(new Date(2026, 2, 4, 22, 0))]);
+    expect(order).toEqual([`fix:${A}`, `fix:${T}`, 'report']);
+  });
+
+  it('still reports when the night fails, and a Reporter failure is logged without changing the status', async () => {
+    const s = night(A);
+    let reports = 0;
+    const deps: NightDeps = {
+      ...s.deps,
+      async report() {
+        reports++;
+        throw new Error('gh is down');
+      },
+    };
+    expect(await runNight(deps)).not.toBe('succeeded');
+    expect(reports).toBe(1);
+    const failed = s.events().find((e) => e.event === 'report_failed');
+    expect(failed?.detail['error']).toBe('gh is down');
   });
 
   it('a STOP file between the phases stops the night', async () => {

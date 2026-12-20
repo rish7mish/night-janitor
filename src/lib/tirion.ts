@@ -10,7 +10,27 @@ export interface TirionResult {
   readonly durationMs: number;
 }
 
-export type TirionRunner = (worktree: string, prompt: string) => Promise<TirionResult>;
+export interface TirionCallOptions {
+  /** Overrides the configured model for this call (the Fixer uses it for the retry model). */
+  readonly model?: string;
+  /** Tirion --access level; the Fixer uses the default 'workspace', the Reporter intro 'manual'. */
+  readonly access?: 'workspace' | 'manual';
+}
+
+export type TirionRunner = (worktree: string, prompt: string, opts?: TirionCallOptions) => Promise<TirionResult>;
+
+/** Tirion command-line arguments for one headless call. The profile flag is only present when one is configured. */
+export function tirionArgs(
+  config: Pick<Config, 'tirionModel' | 'tirionProviderProfile'>,
+  worktree: string,
+  prompt: string,
+  opts: TirionCallOptions = {},
+): string[] {
+  const args = ['-C', worktree, '--build-base-model', opts.model ?? config.tirionModel];
+  if (config.tirionProviderProfile !== '') args.push('--build-provider-profile', config.tirionProviderProfile);
+  args.push('--access', opts.access ?? 'workspace', '--prompt', prompt);
+  return args;
+}
 
 export interface PromptInput {
   readonly rule: string;
@@ -65,11 +85,11 @@ export function saysNotPresent(output: string): boolean {
 
 /** Runs Tirion through Omega's shell subagent in an env-scrubbed LocalSandbox rooted at the worktree. */
 export function createTirionRunner(
-  config: Pick<Config, 'tirionBin' | 'tirionModel' | 'tirionTimeoutMs'>,
+  config: Pick<Config, 'tirionBin' | 'tirionModel' | 'tirionProviderProfile' | 'tirionTimeoutMs'>,
   parentEnv: Env = process.env,
 ): TirionRunner {
   const runner = new CommandSubagentRunner();
-  return async (worktree, prompt) => {
+  return async (worktree, prompt, opts) => {
     const sandbox = new LocalSandbox({
       mode: 'local',
       root: worktree,
@@ -82,7 +102,7 @@ export function createTirionRunner(
       id: 'tirion',
       name: 'tirion',
       command: config.tirionBin,
-      args: ['-C', worktree, '--build-base-model', config.tirionModel, '--access', 'workspace', '--prompt', prompt],
+      args: tirionArgs(config, worktree, prompt, opts),
       timeoutMs: config.tirionTimeoutMs,
     });
     try {

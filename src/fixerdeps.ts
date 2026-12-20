@@ -8,7 +8,11 @@ import { verifyUnit } from './agents/verifier.js';
 import type { SonarPrApi, VerifierDeps } from './agents/verifier.js';
 import { loadFixerState, nightKey } from './lib/fixerstate.js';
 import { createGit, createPushOps } from './lib/git.js';
-import { createGh } from './lib/github.js';
+import { createGh, createGhIssues } from './lib/github.js';
+import { REPORT_LOG_LABEL } from './lib/reportio.js';
+import { formatConsole as formatReportConsole, runReporter } from './agents/reporter.js';
+import type { ReporterDeps } from './agents/reporter.js';
+import { resolve } from 'node:path';
 import { mvnTestCommand, nodeExec, toolEnv } from './lib/proc.js';
 import type { RunLog } from './lib/runlog.js';
 import { SonarClient } from './lib/sonar.js';
@@ -62,7 +66,29 @@ export function createVerifierDeps(config: Config, runLog: RunLog, sonar: SonarC
   };
 }
 
-export function createNightDeps(config: Config, runLog: RunLog): NightDeps {
+function reportNight(config: Config, runLog: RunLog): (night: string) => Promise<void> {
+  return async (night) => {
+    const result = await runReporter(createReporterDeps(config, runLog, { intro: true, issue: true }), night);
+    console.log(formatReportConsole(result));
+  };
+}
+
+/**
+ * Reporter wiring. The intro runs Tirion with --access manual (rooted in the runs folder, so it has nothing to
+ * edit); gh never sees SONAR_TOKEN and always targets the fork explicitly.
+ */
+export function createReporterDeps(config: Config, runLog: RunLog, opts: { intro: boolean; issue: boolean }): ReporterDeps {
+  const ghEnv = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined && e[0] !== 'SONAR_TOKEN'));
+  const tirion = createTirionRunner(config);
+  return {
+    config,
+    runLog,
+    ...(opts.intro ? { intro: (prompt: string, access: 'manual' | 'workspace') => tirion(resolve(config.runsDir), prompt, { access }) } : {}),
+    ...(opts.issue ? { issues: createGhIssues(nodeExec, process.cwd(), ghEnv, config.forkRepo) } : {}),
+  };
+}
+
+export function createNightDeps(config: Config, runLog: RunLog, label: string = REPORT_LOG_LABEL): NightDeps {
   const sonar = requireSonar(config);
   const fixer = createFixerDeps(config, runLog);
   const verifier = createVerifierDeps(config, runLog, sonar);
@@ -87,5 +113,7 @@ export function createNightDeps(config: Config, runLog: RunLog): NightDeps {
       const o = await verifyUnit(verifier, file);
       return { status: o.status, reason: o.reason ?? null, pr: o.pr ?? null };
     },
+    // A rehearsal (any other label) has no report: it would overwrite the official night's file and issue.
+    ...(label === REPORT_LOG_LABEL ? { report: reportNight(config, runLog) } : {}),
   };
 }

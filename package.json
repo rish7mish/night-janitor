@@ -13,6 +13,7 @@
     "scout": "tsx src/index.ts scout",
     "fix": "tsx src/index.ts fix",
     "night": "tsx src/index.ts night",
+    "report": "tsx src/index.ts report",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

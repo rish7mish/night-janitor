@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { parseDiffU0 } from '../src/agents/diffguard.js';
-import { parseFixArgs } from '../src/lib/args.js';
+import { parseFixArgs, parseNightArgs, parseReportArgs } from '../src/lib/args.js';
 import { tirionEnv, toolEnv } from '../src/lib/proc.js';
-import { buildPrompt, parseCost, saysNotPresent } from '../src/lib/tirion.js';
+import { buildPrompt, parseCost, saysNotPresent, tirionArgs } from '../src/lib/tirion.js';
 import { countNeverByRule, classifyAll } from '../src/agents/scout.js';
 import { buildTiers } from '../src/config.js';
 
@@ -86,6 +86,39 @@ describe('parseFixArgs', () => {
     expect(() => parseFixArgs(['--limit', '0'])).toThrow();
     expect(() => parseFixArgs(['--bogus'])).toThrow();
     expect(() => parseFixArgs(['--file'])).toThrow();
+  });
+});
+
+describe('tirionArgs', () => {
+  const base = { tirionModel: 'haiku', tirionProviderProfile: '' };
+  it('unset provider profile adds no flag (current behaviour)', () => {
+    expect(tirionArgs(base, 'wt', 'P')).toEqual(['-C', 'wt', '--build-base-model', 'haiku', '--access', 'workspace', '--prompt', 'P']);
+  });
+  it('a configured profile is passed with --build-provider-profile', () => {
+    const args = tirionArgs({ ...base, tirionProviderProfile: 'night-key' }, 'wt', 'P');
+    expect(args).toEqual(['-C', 'wt', '--build-base-model', 'haiku', '--build-provider-profile', 'night-key', '--access', 'workspace', '--prompt', 'P']);
+  });
+  it('a per-call model and access override the defaults', () => {
+    const args = tirionArgs(base, 'wt', 'P', { model: 'sonnet', access: 'manual' });
+    expect(args).toContain('sonnet');
+    expect(args).not.toContain('haiku');
+    expect(args[args.indexOf('--access') + 1]).toBe('manual');
+  });
+});
+
+describe('parseNightArgs and parseReportArgs', () => {
+  it('--label defaults to night and is validated', () => {
+    expect(parseNightArgs([])).toEqual({ label: 'night' });
+    expect(parseNightArgs(['--label', 'rehearsal'])).toEqual({ label: 'rehearsal' });
+    expect(() => parseNightArgs(['--label'])).toThrow();
+    expect(() => parseNightArgs(['--label', '../x'])).toThrow(/--label/);
+    expect(() => parseNightArgs(['--bogus'])).toThrow();
+  });
+  it('report flags', () => {
+    expect(parseReportArgs([])).toEqual({ noIssue: false, noIntro: false });
+    expect(parseReportArgs(['--date', '2026-12-19', '--no-issue', '--no-intro'])).toEqual({ date: '2026-12-19', noIssue: true, noIntro: true });
+    expect(() => parseReportArgs(['--date', '19-12-2026'])).toThrow(/YYYY-MM-DD/);
+    expect(() => parseReportArgs(['--date'])).toThrow();
   });
 });
 

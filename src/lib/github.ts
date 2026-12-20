@@ -20,14 +20,58 @@ export function parsePrUrl(text: string): PrRef {
   return { number: Number(m[2]), url: m[1] };
 }
 
-/** Every command carries --repo explicitly: on forks gh would otherwise default to upstream. */
-export function createGh(exec: Exec, cwd: string, env: Record<string, string>, repo: string = FORK_REPO): GhOps {
+export interface IssueRef {
+  readonly number: number;
+  readonly url: string;
+  readonly title: string;
+}
+
+/** Issue operations of the Reporter. Bodies travel as files (--body-file), never on the command line. */
+export interface IssueOps {
+  /** The issue with exactly this title (open or closed), if any. */
+  findIssue(title: string): Promise<IssueRef | undefined>;
+  createIssue(title: string, bodyFile: string): Promise<IssueRef>;
+  updateIssue(issue: number, title: string, bodyFile: string): Promise<void>;
+}
+
+export function parseIssueUrl(text: string): { number: number; url: string } {
+  const m = /(https:\/\/github\.com\/[^\s]+\/issues\/(\d+))/.exec(text);
+  if (m?.[1] === undefined || m[2] === undefined) throw new Error('gh did not print an issue URL');
+  return { number: Number(m[2]), url: m[1] };
+}
+
+function ghRunner(exec: Exec, cwd: string, env: Record<string, string>, repo: string) {
   assertForkOnly(repo);
-  const gh = async (args: string[]): Promise<string> => {
+  return async (args: string[]): Promise<string> => {
     const r = await exec('gh', args, { cwd, timeoutMs: 120_000, env });
     if (r.exitCode !== 0) throw new Error(`gh ${args.slice(0, 2).join(' ')} failed: ${r.stderr.trim().slice(0, 300)}`);
     return r.stdout;
   };
+}
+
+/** Every command carries --repo explicitly, and only for the fork. */
+export function createGhIssues(exec: Exec, cwd: string, env: Record<string, string>, repo: string = FORK_REPO): IssueOps {
+  const gh = ghRunner(exec, cwd, env, repo);
+  return {
+    async findIssue(title) {
+      // A plain recent-issues listing, not `--search`: the search index lags and would let a re-run create a duplicate.
+      const out = await gh(['issue', 'list', '--repo', repo, '--state', 'all', '--limit', '200', '--json', 'number,title,url']);
+      const list = JSON.parse(out === '' ? '[]' : out) as IssueRef[];
+      return list.find((i) => i.title === title);
+    },
+    async createIssue(title, bodyFile) {
+      const out = await gh(['issue', 'create', '--repo', repo, '--title', title, '--body-file', bodyFile]);
+      return { ...parseIssueUrl(out), title };
+    },
+    async updateIssue(issue, title, bodyFile) {
+      await gh(['issue', 'edit', String(issue), '--repo', repo, '--title', title, '--body-file', bodyFile]);
+    },
+  };
+}
+
+/** Every command carries --repo explicitly: on forks gh would otherwise default to upstream. */
+export function createGh(exec: Exec, cwd: string, env: Record<string, string>, repo: string = FORK_REPO): GhOps {
+  const gh = ghRunner(exec, cwd, env, repo);
   return {
     async findOpenPr(branch) {
       const out = await gh(['pr', 'list', '--repo', repo, '--head', branch, '--state', 'open', '--json', 'number,url']);

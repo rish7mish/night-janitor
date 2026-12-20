@@ -25,8 +25,11 @@ export interface RunLog {
   log(input: LogInput): RunLogEntry;
 }
 
-/** kind: 'night' for real runs, 'scout-dryrun' for dry runs, 'fix' for CLI Fixer test runs. */
-export type RunLogKind = 'night' | 'scout-dryrun' | 'fix';
+/**
+ * Log label, the `-<label>` part of runs/<date>-<label>.jsonl: 'night' for the official run (the only one the
+ * Reporter reads), 'scout-dryrun' and 'fix' for CLI runs, 'report' for the report command, or a --label such as 'rehearsal'.
+ */
+export type RunLogKind = string;
 
 export function runLogPath(runsDir: string, now: Date, kind: RunLogKind = 'night'): string {
   const day = now.toISOString().slice(0, 10);
