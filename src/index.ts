@@ -16,6 +16,7 @@ import { parseFixArgs, parseNightArgs, parseReportArgs } from './lib/args.js';
 import { createRunLog } from './lib/runlog.js';
 import type { RunLog, RunLogKind } from './lib/runlog.js';
 import { runNight } from './workflow.js';
+import { EXIT_FATAL, EXIT_RETRY, exitCodeForStatus } from './lib/disk.js';
 
 /** `night` logs to runs/<date>-<label>.jsonl (default label "night"); only that default feeds the morning report. */
 function logKind(command: string | undefined, argv: readonly string[]): RunLogKind {
@@ -70,6 +71,9 @@ function printScout(result: ScoutResult): void {
   }
 }
 
+/** Set once the night is really under way; setup errors (config, usage, missing binaries) exit 1 and are not retried. */
+let retryable = false;
+
 async function main(): Promise<void> {
   if (existsSync('.env')) loadEnvFile('.env');
   const config = loadConfig();
@@ -85,8 +89,12 @@ async function main(): Promise<void> {
   } else if (command === 'fix') {
     await runFixCommand(config, runLog, process.argv.slice(3));
   } else if (command === 'night') {
-    const { label } = parseNightArgs(process.argv.slice(3));
-    console.log(`night (${label}): ${await runNight(createNightDeps(config, runLog, label))}`);
+    const { label, phases } = parseNightArgs(process.argv.slice(3));
+    const deps = createNightDeps(config, runLog, label, phases);
+    retryable = true; // from here on a failure is worth a supervised restart
+    const status = await runNight(deps);
+    console.log(`night (${label}): ${status}`);
+    process.exitCode = exitCodeForStatus(status);
   } else if (command === 'reset-state') {
     const r = resetState(config.stateDir);
     console.log(`reset-state: ${r.requeued} queue entries back to pending, ${r.unitsCleared} unit verdicts cleared, plan and checkpoint files removed`);
@@ -101,5 +109,5 @@ async function main(): Promise<void> {
 
 main().catch((err: unknown) => {
   console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
+  process.exit(retryable ? EXIT_RETRY : EXIT_FATAL);
 });

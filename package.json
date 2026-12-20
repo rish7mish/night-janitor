@@ -13,6 +13,7 @@
     "scout": "tsx src/index.ts scout",
     "fix": "tsx src/index.ts fix",
     "night": "tsx src/index.ts night",
+    "night:supervised": "tsx src/supervise.ts",
     "report": "tsx src/index.ts report",
     "reset-state": "tsx src/index.ts reset-state",
     "test": "vitest run",

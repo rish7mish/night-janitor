@@ -15,12 +15,14 @@ import { formatConsole as formatReportConsole, runReporter } from './agents/repo
 import type { ReporterDeps } from './agents/reporter.js';
 import { resolve } from 'node:path';
 import { childPath, resolveCmdExe, resolveTool, withPath } from './lib/bins.js';
+import { cleanTarget, freeDiskGb } from './lib/disk.js';
 import { mvnTestCommand, nodeExec, toolEnv } from './lib/proc.js';
 import type { RunLog } from './lib/runlog.js';
 import { SonarClient } from './lib/sonar.js';
 import { createTirionRunner } from './lib/tirion.js';
 import { countSurefireTests } from './lib/surefire.js';
 import { PHASE_PREFIX, planUnits, savePlan } from './plan.js';
+import type { Phase } from './plan.js';
 import type { NightDeps } from './workflow.js';
 
 /** The parent env minus tokens, with PATH rebuilt from the given resolved programs only. */
@@ -47,12 +49,14 @@ export function createFixerDeps(config: Config, runLog: RunLog): FixerDeps {
   const gitEnv = toolEnvFor([gitBin]);
   const mvnEnv = toolEnvFor([mvnBin], true);
   const mvn = mvnTestCommand(mvnBin, cmdExe);
+  const mvnOnline = mvnTestCommand(mvnBin, cmdExe, process.platform, false);
   return {
     config,
     runLog,
     git: createGit(nodeExec, repo, gitEnv, 'origin/main', { name: config.gitName, email: config.gitEmail }, gitBin),
     tirion: createTirionRunner({ ...config, tirionBin }, process.env, childPath({ binaries: [tirionBin, gitBin] })),
     verify: (worktree) => nodeExec(mvn.command, mvn.args, { cwd: worktree, timeoutMs: config.mvnTimeoutMs, env: mvnEnv, verbatim: true }),
+    verifyOnline: (worktree) => nodeExec(mvnOnline.command, mvnOnline.args, { cwd: worktree, timeoutMs: config.mvnTimeoutMs, env: mvnEnv, verbatim: true }),
     testCount: async (worktree, sinceMs) => countSurefireTests(worktree, sinceMs),
   };
 }
@@ -143,17 +147,17 @@ async function preflightMvn(config: Config, fixer: FixerDeps, runLog: RunLog): P
   await git(['worktree', 'add', '--detach', wt, fixer.git.baseRef]);
   try {
     const started = Date.now();
-    const v = await fixer.verify(wt);
+    const v = await (fixer.verifyOnline ?? fixer.verify)(wt);
     const ok = v.exitCode === 0 && !v.timedOut;
     const output = `${v.stdout}\n${v.stderr}`.trim().slice(-2000);
-    runLog.log({ step: 'night', agent: 'workflow', event: 'preflight', detail: { ok, exitCode: v.exitCode, timedOut: v.timedOut, durationMs: Date.now() - started, ...(ok ? {} : { output }) } });
+    runLog.log({ step: 'night', agent: 'workflow', event: 'preflight', detail: { ok, freeDiskGb: freeDiskGb(repo) ?? null, exitCode: v.exitCode, timedOut: v.timedOut, durationMs: Date.now() - started, ...(ok ? {} : { output }) } });
     if (!ok) throw new Error(`preflight: mvn test fails on a clean ${fixer.git.baseRef} worktree (exit ${v.exitCode}):\n${output}`);
   } finally {
     await nodeExec(gitBin, ['worktree', 'remove', '--force', wt], { cwd: repo, timeoutMs: 60_000, env });
   }
 }
 
-export function createNightDeps(config: Config, runLog: RunLog, label: string = REPORT_LOG_LABEL): NightDeps {
+export function createNightDeps(config: Config, runLog: RunLog, label: string = REPORT_LOG_LABEL, phases?: readonly Phase[]): NightDeps {
   const sonar = requireSonar(config);
   const fixer = createFixerDeps(config, runLog);
   const verifier: VerifierDeps = {
@@ -169,6 +173,7 @@ export function createNightDeps(config: Config, runLog: RunLog, label: string = 
   return {
     config,
     runLog,
+    ...(phases === undefined ? {} : { phases }),
     preflight: () => preflightMvn(config, fixer, runLog),
     async scoutAndPlan(phase) {
       // The test phase scouts with the test tier switched on, whatever ENABLE_TEST_TIER says; the reserve phase
@@ -194,6 +199,7 @@ export function createNightDeps(config: Config, runLog: RunLog, label: string = 
     },
     async verifyUnit(file) {
       const o = await verifyUnit(verifier, file);
+      cleanTarget(config.worktreesDir, file); // the verdict is saved: free the build output
       return { status: o.status, reason: o.reason ?? null, pr: o.pr ?? null };
     },
     // A rehearsal (any other label) has no report: it would overwrite the official night's file and issue.

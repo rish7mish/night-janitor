@@ -44,6 +44,8 @@ export interface UnitsDeps {
   verifyUnit(file: string): Promise<StepOutput>;
   /** Clock for the time window; tests inject one. */
   readonly now?: () => Date;
+  /** Sleep between Scout retries; tests inject an instant one. */
+  readonly sleep?: (ms: number) => Promise<void>;
 }
 
 export interface NightDeps extends UnitsDeps {
@@ -54,6 +56,8 @@ export interface NightDeps extends UnitsDeps {
    * "night"), which must never overwrite the official night's report.
    */
   report?(night: string): Promise<void>;
+  /** Phases to run, in order (default: main, test, reserve). */
+  readonly phases?: readonly Phase[];
   /** Throws when the build is broken before any fix is tried (mvn on a clean origin/main); aborts the night. */
   preflight?(): Promise<void>;
 }
@@ -248,9 +252,34 @@ export async function runUnits(deps: UnitsDeps, phase: Phase = 'main', runner: R
   return result.status;
 }
 
+export const SCOUT_RETRIES = 5;
+export const SCOUT_RETRY_WAIT_MS = 60_000;
+
+/** Network errors and HTTP 5xx/429 (after the Sonar client's own short retries) are worth waiting out. */
+export function isRetryableScoutError(err: unknown): boolean {
+  const text = [err instanceof Error ? err.message : String(err), err instanceof Error && err.cause instanceof Error ? err.cause.message : '', err instanceof Error ? String((err.cause as { code?: unknown } | undefined)?.code ?? '') : '']
+    .join(' ');
+  return /HTTP (5\d\d|429)|fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EPIPE|UND_ERR|socket|network/i.test(text);
+}
+
+/** The phase-start Scout: up to 5 retries, a minute apart, on retryable errors only. */
+export async function scoutWithRetry(deps: NightDeps, phase: Phase): Promise<StepOutput> {
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let retry = 0; ; retry++) {
+    try {
+      return await deps.scoutAndPlan(phase);
+    } catch (err) {
+      if (retry >= SCOUT_RETRIES || !isRetryableScoutError(err)) throw err;
+      const error = err instanceof Error ? err.message : String(err);
+      deps.runLog.log({ step: 'night', agent: 'workflow', event: 'scout_retry', detail: { phase, retry: retry + 1, waitMs: SCOUT_RETRY_WAIT_MS, error } });
+      await sleep(SCOUT_RETRY_WAIT_MS);
+    }
+  }
+}
+
 async function runScoutWorkflow(deps: NightDeps, phase: Phase): Promise<void> {
   const tools = new ToolRegistry();
-  tools.register(tool({ name: 'scout', description: 'Scout and plan', inputSchema: { project: 'string' }, execute: async () => deps.scoutAndPlan(phase) }));
+  tools.register(tool({ name: 'scout', description: 'Scout and plan', inputSchema: { project: 'string' }, execute: async () => scoutWithRetry(deps, phase) }));
   const runtime = new OmegaRuntime({ tools, providers: new ProviderRegistry() });
   const runner = new AgentWorkflowRunner({ runtime, agents: [], onEvent: eventHandler(deps, false, phase) });
   const result = await runner.run(buildScoutWorkflow(), { input: { job: 'scout', phase } });
@@ -290,9 +319,15 @@ async function runPhases(deps: NightDeps): Promise<string> {
       runLog.log({ step: 'night', agent: 'workflow', event: 'preflight_failed', detail: { error } });
       return 'infra_error';
     }
+    // The build works again: an earlier infra-error streak (which stopped a previous attempt) no longer applies.
+    const st = loadFixerState(config.stateDir, nightKey(nowOf(deps)));
+    if (st.infraStreak !== undefined) {
+      delete st.infraStreak;
+      saveFixerState(config.stateDir, st);
+    }
   }
   // Resume at the last phase that has a checkpoint; later phases run after it, earlier ones are done.
-  const phases: readonly Phase[] = ['main', 'test', 'reserve'];
+  const phases: readonly Phase[] = deps.phases ?? ['main', 'test', 'reserve'];
   let start = 0;
   for (const [i, p] of phases.entries()) {
     if (existsSync(ckptFile(config, p)) && loadPlan(config.stateDir, p) !== undefined) start = i;

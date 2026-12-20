@@ -258,12 +258,28 @@ async function runVerification(deps: VerifierDeps, state: FixerState, file: stri
   return judge(deps, state, unit, file, pr, sha, pushedAtMs);
 }
 
+/**
+ * A verified unit is only skipped while its branch still sits at the commit we pushed. A local rev-parse is the
+ * only check (no fetch, push or Sonar call); when the branch or the recorded SHA is unknown it counts as unchanged.
+ */
+async function hasNewCommits(deps: VerifierDeps, file: string, unit: UnitState): Promise<boolean> {
+  if (unit.pushedSha === undefined) return false;
+  try {
+    return (await deps.push.branchSha(unitBranch(file))) !== unit.pushedSha;
+  } catch {
+    return false;
+  }
+}
+
 /** Verify one unit. Idempotent: a verified unit is skipped; push and PR are reused when already present. */
 export async function verifyUnit(deps: VerifierDeps, file: string): Promise<VerifyOutcome> {
   const { config } = deps;
   const state = loadFixerState(config.stateDir, nightKey(new Date(deps.now())));
   const unit = (state.units[file] ??= { branch: unitBranch(file) });
-  if (unit.status === 'verified') return { status: 'verified', ...(unit.prNumber === undefined ? {} : { pr: unit.prNumber }) };
+  if (unit.status === 'verified') {
+    if (!(await hasNewCommits(deps, file, unit))) return { status: 'verified', ...(unit.prNumber === undefined ? {} : { pr: unit.prNumber }) };
+    log(deps, 'verified_unit_new_commits', { file, pushedSha: unit.pushedSha ?? null });
+  }
   const done = loadQueue(config.stateDir).filter((e) => unitKey(e.file, e.rule) === file && e.status === 'done');
   let outcome: VerifyOutcome;
   if (done.length === 0) {

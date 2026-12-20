@@ -74,7 +74,7 @@ describe.runIf(process.platform === 'win32')('real cmd.exe spawn of a .cmd in a 
     const cmd = mvnTestCommand(script, resolveCmdExe());
     const ok = await nodeExec(cmd.command, cmd.args, { cwd: dir, timeoutMs: 20_000, env: withPath({}, childPath({ binaries: [script] })), verbatim: true });
     expect(ok.exitCode).toBe(0);
-    expect(ok.stdout).toContain('args=-q -B test');
+    expect(ok.stdout).toContain('args=-o -q -B test');
     const broken = await nodeExec(cmd.command, cmd.args, { cwd: dir, timeoutMs: 20_000, env: withPath({}, childPath({ binaries: [script] })) });
     expect(broken.exitCode).not.toBe(0);
   });

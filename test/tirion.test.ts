@@ -108,8 +108,13 @@ describe('tirionArgs', () => {
 
 describe('parseNightArgs and parseReportArgs', () => {
   it('--label defaults to night and is validated', () => {
-    expect(parseNightArgs([])).toEqual({ label: 'night' });
-    expect(parseNightArgs(['--label', 'rehearsal'])).toEqual({ label: 'rehearsal' });
+    const all = ['main', 'test', 'reserve'];
+    expect(parseNightArgs([])).toEqual({ label: 'night', phases: all });
+    expect(parseNightArgs(['--label', 'rehearsal'])).toEqual({ label: 'rehearsal', phases: all });
+    expect(parseNightArgs(['--phases', 'reserve'])).toEqual({ label: 'night', phases: ['reserve'] });
+    expect(parseNightArgs(['--phases', 'reserve,main']).phases).toEqual(['main', 'reserve']);
+    expect(() => parseNightArgs(['--phases', 'main,bogus'])).toThrow(/--phases/);
+    expect(() => parseNightArgs(['--phases'])).toThrow();
     expect(() => parseNightArgs(['--label'])).toThrow();
     expect(() => parseNightArgs(['--label', '../x'])).toThrow(/--label/);
     expect(() => parseNightArgs(['--bogus'])).toThrow();

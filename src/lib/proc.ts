@@ -59,11 +59,18 @@ export function toolEnv(parent: Env): Record<string, string> {
  * mvn command by absolute path. On Windows mvn is a .cmd file, so it goes through the absolute cmd.exe with a
  * fixed string around the resolved mvn path (no shell:true, no input).
  */
-export function mvnTestCommand(mvn: string, cmdExe: string | undefined, platform: string = process.platform): { command: string; args: string[] } {
-  if (platform !== 'win32') return { command: mvn, args: ['-q', '-B', 'test'] };
+export function mvnTestCommand(
+  mvn: string,
+  cmdExe: string | undefined,
+  platform: string = process.platform,
+  /** Per-issue verify runs offline (`-o -q`); the preflight runs online (`-B test`, which also warms the local repository). */
+  offline = true,
+): { command: string; args: string[] } {
+  const mvnArgs = offline ? ['-o', '-q', '-B', 'test'] : ['-B', 'test'];
+  if (platform !== 'win32') return { command: mvn, args: mvnArgs };
   if (cmdExe === undefined) throw new Error('cmd.exe path is required to run mvn on Windows');
   if (/["%&^|<>]/.test(mvn)) throw new Error(`MVN_BIN path contains a character cmd.exe would interpret: ${mvn}`);
-  return { command: cmdExe, args: ['/d', '/s', '/c', `""${mvn}" -q -B test"`] };
+  return { command: cmdExe, args: ['/d', '/s', '/c', `""${mvn}" ${mvnArgs.join(' ')}"`] };
 }
 
 function killTree(child: ChildProcess): void {

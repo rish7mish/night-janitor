@@ -267,6 +267,38 @@ describe('verifier: follow-up on SonarQube feedback', () => {
   });
 });
 
+describe('verifier: verified units with new commits', () => {
+  const SHA2 = 'c'.repeat(40);
+
+  it('a verified unit with a new local commit is pushed, its open PR reused, and judged on exactly that SHA', async () => {
+    const s = setup({ existingPr: true, shas: [SHA, SHA2], lists: [[analysed(SHA)], [analysed(SHA2)]] });
+    expect(await verifyUnit(s.deps, FILE)).toMatchObject({ status: 'verified', pr: 7 });
+    expect(s.calls.filter((c) => c.startsWith('push:'))).toHaveLength(1);
+    s.calls.length = 0;
+    expect(await verifyUnit(s.deps, FILE)).toMatchObject({ status: 'verified', pr: 7 });
+    expect(s.calls.filter((c) => c.startsWith('push:'))).toHaveLength(1); // the new commit
+    expect(s.calls.some((c) => c.startsWith('create'))).toBe(false); // PR reused
+    expect(s.calls).toContain('gate');
+    expect(s.events().map((e) => e.event)).toContain('verified_unit_new_commits');
+    expect(loadFixerState(s.config.stateDir, nightKey(new Date(T0))).units[FILE]).toMatchObject({ pushedSha: SHA2, status: 'verified' });
+  });
+
+  it('a new commit is not trusted until Sonar analysed it: stale analysis keeps waiting', async () => {
+    const s = setup({ existingPr: true, shas: [SHA, SHA2], lists: [[analysed(SHA)], [analysed(SHA)], [analysed(SHA2)]] });
+    await verifyUnit(s.deps, FILE);
+    await verifyUnit(s.deps, FILE);
+    expect(s.events().filter((e) => e.event === 'sonar_wait').map((e) => e.detail['state'])).toEqual(['ready', 'stale', 'ready']);
+  });
+
+  it('a verified unit with no new commits makes no push, fetch, gh or Sonar call', async () => {
+    const s = setup();
+    await verifyUnit(s.deps, FILE);
+    s.calls.length = 0;
+    expect(await verifyUnit(s.deps, FILE)).toMatchObject({ status: 'verified' });
+    expect(s.calls).toEqual([]);
+  });
+});
+
 describe('verifier: comment dedupe', () => {
   const draftComments = (calls: string[]) => calls.filter((c) => c.startsWith('comment:Left as draft'));
 
@@ -340,8 +372,11 @@ describe('github, title, body, mvn', () => {
 
   it('mvn uses a constant command and never a shell option', () => {
     const cmd = 'C:\\Windows\\System32\\cmd.exe';
-    expect(mvnTestCommand('C:\\m\\bin\\mvn.cmd', cmd, 'win32')).toEqual({ command: cmd, args: ['/d', '/s', '/c', '""C:\\m\\bin\\mvn.cmd" -q -B test"'] });
-    expect(mvnTestCommand('/opt/mvn/bin/mvn', undefined, 'linux')).toEqual({ command: '/opt/mvn/bin/mvn', args: ['-q', '-B', 'test'] });
+    expect(mvnTestCommand('C:\\m\\bin\\mvn.cmd', cmd, 'win32')).toEqual({ command: cmd, args: ['/d', '/s', '/c', '""C:\\m\\bin\\mvn.cmd" -o -q -B test"'] });
+    expect(mvnTestCommand('/opt/mvn/bin/mvn', undefined, 'linux')).toEqual({ command: '/opt/mvn/bin/mvn', args: ['-o', '-q', '-B', 'test'] });
+    // the preflight is online: no -o, no -q
+    expect(mvnTestCommand('/opt/mvn/bin/mvn', undefined, 'linux', false).args).toEqual(['-B', 'test']);
+    expect(mvnTestCommand('C:\\m\\bin\\mvn.cmd', cmd, 'win32', false).args[3]).toBe('""C:\\m\\bin\\mvn.cmd" -B test"');
     expect(() => mvnTestCommand('C:\\m&calc\\mvn.cmd', cmd, 'win32')).toThrow(/interpret/);
     expect(() => mvnTestCommand('C:\\m\\mvn.cmd', undefined, 'win32')).toThrow(/cmd.exe/);
   });

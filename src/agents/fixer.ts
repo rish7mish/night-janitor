@@ -22,6 +22,8 @@ export interface FixerDeps {
   readonly tirion: TirionRunner;
   /** Runs `mvn -q -B test` in the worktree. */
   readonly verify: (worktree: string) => Promise<ExecResult>;
+  /** Online `mvn -B test` for the preflight; falls back to `verify`. */
+  readonly verifyOnline?: (worktree: string) => Promise<ExecResult>;
   /** Tests run per the surefire reports written at or after `sinceMs`; undefined when there are none. */
   readonly testCount: (worktree: string, sinceMs: number) => Promise<number | undefined>;
   readonly now?: () => Date;

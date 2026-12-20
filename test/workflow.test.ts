@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
-import { nightKey, saveFixerState } from '../src/lib/fixerstate.js';
+import { loadFixerState, nightKey, saveFixerState } from '../src/lib/fixerstate.js';
 import { createRunLog } from '../src/lib/runlog.js';
 import { PHASE_PREFIX, loadPlan, planUnits, remainingPlan, savePlan } from '../src/plan.js';
 import type { Phase } from '../src/plan.js';
@@ -148,6 +148,66 @@ describe('stop leaves untouched units alone', () => {
     const s = setup();
     await runUnits(stoppedFix(s, true));
     expect(s.calls).toEqual([`fix:${A}`, `verify:${A}`]);
+  });
+});
+
+describe('patient scout and --phases', () => {
+  const evening = () => new Date(2026, 2, 4, 22, 0);
+
+  function flaky(errors: Error[], phases?: Phase[]) {
+    const s = setup(undefined, { t: evening() });
+    const slept: number[] = [];
+    let attempts = 0;
+    const scouts: Phase[] = [];
+    const deps: NightDeps = {
+      ...s.deps,
+      ...(phases === undefined ? {} : { phases }),
+      sleep: async (ms) => void slept.push(ms),
+      async scoutAndPlan(phase) {
+        attempts++;
+        const err = errors.shift();
+        if (err !== undefined) throw err;
+        scouts.push(phase);
+        savePlan(s.config.stateDir, planUnits([], {}), phase);
+        return {};
+      },
+    };
+    return { s, deps, slept, scouts, attempts: () => attempts };
+  }
+
+  it('retries a network error or HTTP 5xx up to 5 times, a minute apart, then continues', async () => {
+    const f = flaky([new TypeError('fetch failed'), new Error('Sonar request failed: HTTP 503 for x'), new Error('x', { cause: Object.assign(new Error('c'), { code: 'ECONNRESET' }) })], ['main']);
+    expect(await runNight(f.deps)).toBe('succeeded');
+    expect(f.slept).toEqual([60_000, 60_000, 60_000]);
+    expect(f.scouts).toEqual(['main']);
+    expect(f.s.events().filter((e) => e.event === 'scout_retry')).toHaveLength(3);
+  });
+
+  it('fails after 5 retries, and never retries a non-network error', async () => {
+    const six = Array.from({ length: 6 }, () => new Error('Sonar request failed: HTTP 500 for x'));
+    const a = flaky(six, ['main']);
+    await expect(runNight(a.deps)).rejects.toThrow(/scout workflow/);
+    expect(a.attempts()).toBe(6);
+    expect(a.slept).toHaveLength(5);
+    const b = flaky([new Error('Sonar request failed: HTTP 401 for x')], ['main']);
+    await expect(runNight(b.deps)).rejects.toThrow();
+    expect(b.attempts()).toBe(1);
+    expect(b.slept).toEqual([]);
+  });
+
+  it('--phases runs only the listed phases (reserve alone)', async () => {
+    const f = flaky([], ['reserve']);
+    expect(await runNight(f.deps)).toBe('succeeded');
+    expect(f.scouts).toEqual(['reserve']);
+    expect(f.s.events().filter((e) => e.event === 'phase_start').map((e) => e.detail['phase'])).toEqual(['reserve']);
+  });
+
+  it('a passing preflight clears an infra-error streak left by an earlier attempt', async () => {
+    const f = flaky([], ['main']);
+    saveFixerState(f.s.config.stateDir, { night: nightKey(evening()), costUsd: 0, startedUnits: [], units: {}, infraStreak: 3 });
+    const deps: NightDeps = { ...f.deps, async preflight() {} };
+    expect(await runNight(deps)).toBe('succeeded');
+    expect(loadFixerState(f.s.config.stateDir, nightKey(evening())).infraStreak).toBeUndefined();
   });
 });
 
