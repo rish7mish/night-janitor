@@ -1,54 +1,112 @@
 # Night Janitor
 
-A team of AI agents on Omega (Future AGI's agent framework) that works overnight on the fork
-`rish7mish/joda-time` (Java 8, Maven). It picks safe SonarQube Cloud issues, fixes them, verifies
-each fix, and opens pull requests on the fork only.
+[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=rish7mish_night-janitor&metric=alert_status)](https://sonarcloud.io/project/overview?id=rish7mish_night-janitor)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Status: Scout, Fixer, Verifier and Reporter are real.
+**Night Janitor - an overnight agent that fixes safe SonarQube issues and opens draft PRs, built with Tirion and Omega.**
 
-## How to run
+## What it does
+
+Every night it works through safe SonarQube issues in the fork `rish7mish/joda-time` (Java 8, Maven).
+It fixes them with Tirion headless, proves each fix, and opens draft PRs **on the fork only**.
+It never merges and never touches upstream.
+
+See the bot's work: https://github.com/rish7mish/joda-time/pulls - run logs in `runs/`.
+
+## How it works
+
+```
+ SonarQube      +-------+    +-------+    +----------+    +----------+
+ Cloud API  --> | Scout | -> | Fixer | -> | Verifier | -> | Reporter |
+                +-------+    +-------+    +----------+    +----------+
+                classify     tirion +      push, draft     runs/ report
+                SAFE/RISKY/  guards +      PR, Sonar gate  + GitHub issue
+                NEVER        mvn test
+```
+
+Run as an Omega workflow with one `fix_` and one `verify_` step per file, with checkpoints and resume.
+
+- **Scout**: pulls issues from the SonarQube API and classifies them SAFE / RISKY / NEVER.
+- **Fixer**: one issue at a time with `tirion --prompt`, then the diff guard, then `mvn test` (offline), one
+  commit per issue. Models come from `FIXER_TIRION_MODEL` / `FIXER_TIRION_RETRY_MODEL`; this project runs
+  `claude-haiku-5-5` first and `claude-sonnet-5-5` on retry.
+- **Verifier**: push, draft PR, wait for the SonarQube PR analysis of exactly that commit SHA, read the gate.
+  If SonarQube flags new issues it runs a follow-up loop (max 2 rounds).
+- **Reporter**: the morning report in `runs/` plus a GitHub issue.
+- **Phases**: main code -> test code -> reserve (comment-only "document empty blocks") until the 06:30 window
+  closes. A supervisor auto-restarts on crash and Omega resumes from the checkpoint.
+
+## How the tools work together
+
+SonarQube Cloud finds the issues -> Omega runs the night as a durable per-file workflow (checkpoint, resume)
+-> Tirion makes each fix headless -> SonarQube judges every PR, and its new findings flow back into the Fixer
+through the follow-up loop.
+
+## Safety rails
+
+- Fork-only: every GitHub target goes through `assertForkOnly`; it never merges
+- Diff guard: line window (+/-6 of the issue line), size cap (10 changed lines), no removing assert/fail in tests,
+  comment-only for reserve
+- Test-count guard
+- Stale-SHA guard (the gate is read for the exact commit pushed)
+- `STOP` file halts the run
+- Cost cap (default 15 USD) and PR cap (default 150 per night)
+- Work window (no new unit after 06:30)
+- Infra circuit breaker
+- No gate weakening or issue suppression
+
+## Proven before the real night
+
+From the logs in `runs/`:
+
+- The follow-up loop fixed SonarQube's feedback on PR #6 in 2 rounds.
+- Kill test: the child process was killed mid-run (exit code 4294967295), the supervisor restarted it and Omega
+  resumed from superstep 4.
+- The diff guard refused fixes that would delete commented-out `assert` / `fail(` lines in test files.
+- Reserve PR #12 added one explanatory comment.
+- The smoke test caught a real bug (the follow-up wiped the queue), fixed in `c23e977`.
+
+## SonarQube on this repo too
+
+S2871, S4036, S8786 and S7737 were flagged on this repo and fixed: S2871 in `06573d3`; S4036, S8786 and S7737 in
+`dc2d46b`. The quality gate is green.
+
+## Built with Tirion
+
+Tirion was the main tool used to build this repo, and it is also the fixer at runtime.
+
+## Run it
+
+Prerequisites: Node 20+, a JDK that builds joda-time (it targets Java 8), Maven, `gh` (GitHub CLI), `tirion`.
 
 ```powershell
 npm install
-copy .env.example .env      # then set SONAR_TOKEN (never commit .env)
-npm run scout               # dry run: classify issues, write state/queue.json, print the queue
-npm run night               # run the Omega workflow (create a STOP file to halt); ends with the morning report
-npm run night -- --label rehearsal   # log to runs/<date>-rehearsal.jsonl; never reported, no report written
-npm run report -- --date 2026-12-19  # rebuild the morning report (--no-issue, --no-intro to skip those parts)
-npm test
-npm run typecheck
+copy .env.example .env                        # set SONAR_TOKEN, TARGET_REPO_PATH (never commit .env)
+npm run night:supervised                      # night run with auto-restart (recommended)
+npm run night                                 # same run, no supervisor
+npm run reset-state                           # clear state for a fresh run
+npm run report -- --date 2026-12-19           # rebuild a morning report (--no-issue, --no-intro)
 ```
 
-Each file with SAFE issues is one work unit (one branch and one PR later); its issues are
-fixed bottom-up (descending line order), each as its own verified commit.
+Options for `night` / `night:supervised`:
 
-## Architecture
+- `--label <name>`: log to `runs/<date>-<name>.jsonl`; only `night` feeds the report, other labels (e.g.
+  `rehearsal`) never touch GitHub issues
+- `--phases main,test,reserve`: run only these phases (default: all, in order)
 
-```
-            +-------+    +-------+    +----------+    +----------+
- Sonar  --> | Scout | -> | Fixer | -> | Verifier | -> | Reporter |
- Cloud      +-------+    +-------+    +----------+    +----------+
-               |  classify SAFE/RISKY/NEVER   (stubs today)
-               v
-        state/queue.json  (merged by Sonar issue key, idempotent)
-               |
-        runs/<date>-night.jsonl  (append-only run log, committed as evidence)
-```
-
-The Reporter reads only the `night`-labelled run logs of one night (noon to noon UTC) plus `state/fixer.json`
-and `state/queue.json`, and writes `runs/<date>-morning-report.md` and one GitHub issue per date on the fork
-(updated, never duplicated). Its optional Tirion intro is dropped for a plain template if it contains any number
-that is not in the stats it was written from.
-
-Every step is idempotent because Omega re-runs the interrupted step on resume.
-All GitHub targeting goes through `assertForkOnly`, which throws for any repo but the fork.
+Create a `STOP` file in the repo root to halt the run.
 
 ## Tools used
 
-- Tirion: main build tool
-- Omega: agent runtime
+- Tirion (SonarSource): the fixer and main build tool
+- Omega (Future AGI): agent workflow runtime
 - SonarQube Cloud: issue source and quality gate
-- Claude Code: used for the feasibility spike and pre-publish review
+- GitHub CLI: pushes and draft PRs
+- Claude Code: supporting tool (initial spike, pre-publish review, debugging)
+
+## Night 1 results
+
+_To be filled in after the first overnight run._
 
 ## License
 
