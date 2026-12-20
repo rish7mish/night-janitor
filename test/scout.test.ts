@@ -156,3 +156,15 @@ describe('tier-aware merge', () => {
     expect(mergeQueue([main, test, res], [], scope).map((e) => e.key)).toEqual(['r']);
   });
 });
+
+describe('follow-up queueing', () => {
+  it('only adds: pending entries of other files stay pending, new issues are added', async () => {
+    const { queueFollowUpIssues } = await import('../src/fixerdeps.js');
+    const dir = mkdtempSync(join(tmpdir(), 'nj-fu-'));
+    const p = (key: string, file: string): QueueEntry => ({ key, rule: 'java:S125', file, line: 1, message: 'm', status: 'pending', recheckBeforeFix: true });
+    saveQueue(dir, [p('a', 'src/main/A.java'), p('b', 'src/main/B.java'), p('c', 'src/test/T.java')]);
+    queueFollowUpIssues(dir, 'src/main/A.java', [{ key: 'n1', rule: 'java:S125', component: 'p:src/main/A.java', line: 299, message: 'm' }]);
+    const q = loadQueue(dir);
+    expect(q.map((e) => [e.key, e.status]).sort()).toEqual([['a', 'pending'], ['b', 'pending'], ['c', 'pending'], ['n1', 'pending']]);
+  });
+});

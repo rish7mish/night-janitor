@@ -19,6 +19,7 @@ import { cleanTarget, freeDiskGb } from './lib/disk.js';
 import { mvnTestCommand, nodeExec, toolEnv } from './lib/proc.js';
 import type { RunLog } from './lib/runlog.js';
 import { SonarClient } from './lib/sonar.js';
+import type { SonarIssue } from './lib/sonar.js';
 import { createTirionRunner } from './lib/tirion.js';
 import { countSurefireTests } from './lib/surefire.js';
 import { PHASE_PREFIX, planUnits, savePlan } from './plan.js';
@@ -157,6 +158,12 @@ async function preflightMvn(config: Config, fixer: FixerDeps, runLog: RunLog): P
   }
 }
 
+/** A follow-up only adds entries: the empty scope keeps every other pending entry untouched. */
+export function queueFollowUpIssues(stateDir: string, unit: string, issues: readonly SonarIssue[]): void {
+  const fresh = buildQueue(issues.map((issue) => ({ issue, file: fileOfKey(unit), decision: { class: 'SAFE' as const, reason: 'follow-up on SonarQube PR feedback' } })));
+  saveQueue(stateDir, mergeQueue(loadQueue(stateDir), fresh, () => false));
+}
+
 export function createNightDeps(config: Config, runLog: RunLog, label: string = REPORT_LOG_LABEL, phases?: readonly Phase[]): NightDeps {
   const sonar = requireSonar(config);
   const fixer = createFixerDeps(config, runLog);
@@ -164,8 +171,7 @@ export function createNightDeps(config: Config, runLog: RunLog, label: string = 
     ...createVerifierDeps(config, runLog, sonar),
     // Sonar feedback: queue the PR's new issues as pending entries and let the Fixer work them on the unit's branch.
     async followUp(file, issues) {
-      const fresh = buildQueue(issues.map((issue) => ({ issue, file: fileOfKey(file), decision: { class: 'SAFE' as const, reason: 'follow-up on SonarQube PR feedback' } })));
-      saveQueue(config.stateDir, mergeQueue(loadQueue(config.stateDir), fresh));
+      queueFollowUpIssues(config.stateDir, file, issues);
       const s = await runFixer(fixer, { file });
       return { fixed: s.done, refused: s.refused };
     },
