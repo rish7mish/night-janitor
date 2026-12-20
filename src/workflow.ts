@@ -54,6 +54,13 @@ export interface NightDeps extends UnitsDeps {
    * "night"), which must never overwrite the official night's report.
    */
   report?(night: string): Promise<void>;
+  /** Throws when the build is broken before any fix is tried (mvn on a clean origin/main); aborts the night. */
+  preflight?(): Promise<void>;
+}
+
+/** Omega fails a run past `maxSupersteps`; a graph needs input + 2 steps per unit + output, plus a margin for resumes. */
+export function maxSuperstepsFor(units: number): number {
+  return 2 * units + 20;
 }
 
 interface RunStatus {
@@ -148,7 +155,7 @@ function eventHandler(deps: UnitsDeps, saveCheckpoints: boolean, phase: Phase) {
  * After the window closes the graph still runs to its end, but every step of a unit that was not
  * started is skipped; a unit that already started is finished, including its verify step.
  */
-function unitsRunner(deps: UnitsDeps, phase: Phase): Runner {
+function unitsRunner(deps: UnitsDeps, phase: Phase, units: number): Runner {
   const deadline = windowDeadline(deps);
   const closed = (): boolean => nowOf(deps).getTime() >= deadline.getTime();
   const fixedHere = new Set<string>();
@@ -177,7 +184,7 @@ function unitsRunner(deps: UnitsDeps, phase: Phase): Runner {
   tools.register(unitTool('fix_unit', 'Fix one file unit: Tirion fixes, mvn verifies, commits locally', fix));
   tools.register(unitTool('verify_unit', 'Push the unit branch, open a draft PR, wait for SonarQube', verify));
   const runtime = new OmegaRuntime({ tools, providers: new ProviderRegistry() });
-  return new AgentWorkflowRunner({ runtime, agents: [], onEvent: eventHandler(deps, true, phase) });
+  return new AgentWorkflowRunner({ runtime, agents: [], maxSupersteps: maxSuperstepsFor(units), onEvent: eventHandler(deps, true, phase) });
 }
 
 async function freshRun(deps: UnitsDeps, runner: Runner, plan: Plan, phase: Phase): Promise<RunStatus> {
@@ -213,7 +220,7 @@ function emptyRun(): RunStatus {
 }
 
 /** Run (or resume) the units workflow of a phase from its plan file. Returns Omega's run status. */
-export async function runUnits(deps: UnitsDeps, phase: Phase = 'main', runner: Runner = unitsRunner(deps, phase)): Promise<string> {
+export async function runUnits(deps: UnitsDeps, phase: Phase = 'main', runner: Runner = unitsRunner(deps, phase, loadPlan(deps.config.stateDir, phase)?.units.length ?? 0)): Promise<string> {
   const plan = loadPlan(deps.config.stateDir, phase);
   const path = ckptFile(deps.config, phase);
   if (plan === undefined || plan.units.length === 0) {
@@ -260,6 +267,15 @@ async function runPhases(deps: NightDeps): Promise<string> {
     runLog.log({ step: 'night', agent: 'workflow', event: 'stopped', detail: `stop file ${config.stopFile} present` });
     return 'stopped';
   }
+  if (deps.preflight !== undefined) {
+    try {
+      await deps.preflight();
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      runLog.log({ step: 'night', agent: 'workflow', event: 'preflight_failed', detail: { error } });
+      return 'infra_error';
+    }
+  }
   const testResuming = existsSync(ckptFile(config, 'test')) && loadPlan(config.stateDir, 'test') !== undefined;
   if (!testResuming) {
     const status = await runPhase(deps, 'main');
@@ -287,6 +303,10 @@ function testPhaseBlocker(deps: NightDeps): string | undefined {
   if (reason === 'stop-file') {
     runLog.log({ step: 'night', agent: 'workflow', event: 'stopped', detail: `stop file ${config.stopFile} present` });
     return 'stopped';
+  }
+  if (reason === 'infra_error') {
+    runLog.log({ step: 'night', agent: 'workflow', event: 'stopped', detail: { reason: 'infra_error' } });
+    return 'infra_error';
   }
   const deadline = windowDeadline(deps);
   if (now.getTime() >= deadline.getTime()) {

@@ -143,6 +143,7 @@ function harness(script: Script): Harness {
     runLog,
     git,
     now: () => new Date('2026-03-04T20:00:00Z'),
+    minVerifyMs: 0,
     tirion: async (_wt, prompt, opts): Promise<TirionResult> => {
       prompts.push(prompt);
       models.push(opts?.model);
@@ -591,6 +592,65 @@ describe('fixer: model per attempt', () => {
     const set = harness({ entries: [entry('k', FILE, 412)], edits: [edit(FILE, 412)], config: { tirionProviderProfile: 'night-key' } });
     await set.run();
     expect(set.logText()).toContain('"profile":"night-key"');
+  });
+});
+
+describe('fixer: verify infrastructure errors', () => {
+  const instantFail: ExecResult = { exitCode: 1, stdout: 'out', stderr: 'mvn.cmd is not recognized', timedOut: false };
+  const realMvn = (h: Harness) => ((h.deps as { minVerifyMs?: number }).minVerifyMs = 3000);
+
+  it('a verify failing in under 3s is an infra error: no retry, issue stays pending, output tail is logged', async () => {
+    const h = harness({ entries: [entry('k', FILE, 412)], edits: [edit(FILE, 412), edit(FILE, 412)], verifies: [instantFail] });
+    realMvn(h);
+    const s = await h.run();
+    expect(h.prompts).toHaveLength(1);
+    expect(statusOf(h, 'k')).toBe('pending');
+    expect(s).toMatchObject({ refused: 0, skipped: 1 });
+    expect(h.git.calls).toContain('revert');
+    expect(h.logText()).toContain('mvn.cmd is not recognized');
+    expect(h.logText()).toContain('"event":"verify_infra_error"');
+  });
+
+  it('a failure with no surefire reports is an infra error even when slow enough', async () => {
+    const h = harness({ entries: [entry('k', FILE, 412)], edits: [edit(FILE, 412)], verifies: [failTest], counts: [undefined] });
+    await h.run();
+    expect(h.prompts).toHaveLength(1);
+    expect(statusOf(h, 'k')).toBe('pending');
+  });
+
+  it('a real test failure (reports exist) is still retried and refused as before', async () => {
+    const h = harness({ entries: [entry('k', FILE, 412)], edits: [edit(FILE, 412), edit(FILE, 412)], verifies: [failTest, failTest] });
+    await h.run();
+    expect(h.prompts).toHaveLength(2);
+    expect(statusOf(h, 'k')).toBe('refused');
+  });
+
+  it('three consecutive infra errors stop the night with infra_error; the streak persists in fixer.json', async () => {
+    const h = harness({
+      entries: [entry('a', FILE, 500), entry('b', FILE, 400), entry('c', FILE, 300), entry('d', FILE, 200)],
+      edits: [edit(FILE, 500), edit(FILE, 400), edit(FILE, 300), edit(FILE, 200)],
+      verifies: [instantFail, instantFail, instantFail],
+    });
+    realMvn(h);
+    const s = await h.run();
+    expect(s.stoppedBy).toBe('infra_error');
+    expect(h.prompts).toHaveLength(3);
+    expect(statusOf(h, 'd')).toBe('pending');
+    expect(loadFixerState(join(h.dir, 'state'), nightKey(new Date('2026-03-04T20:00:00Z'))).infraStreak).toBe(3);
+    expect((await h.run()).stoppedBy).toBe('infra_error'); // a second call is stopped immediately
+    expect(h.prompts).toHaveLength(3);
+  });
+
+  it('a good verify resets the streak', async () => {
+    const h = harness({
+      entries: [entry('a', FILE, 500), entry('b', FILE, 400), entry('c', FILE, 300)],
+      edits: [edit(FILE, 500), edit(FILE, 400), edit(FILE, 300)],
+      verifies: [instantFail, ok, instantFail],
+    });
+    realMvn(h);
+    const s = await h.run();
+    expect(s.stoppedBy).toBeUndefined();
+    expect(loadFixerState(join(h.dir, 'state'), nightKey(new Date('2026-03-04T20:00:00Z'))).infraStreak).toBe(1);
   });
 });
 

@@ -1,4 +1,8 @@
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { mvnTestCommand, nodeExec } from '../src/lib/proc.js';
 import { childPath, javaBinDir, resolveBinary, resolveCmdExe, resolveTool, systemDirs, withPath } from '../src/lib/bins.js';
 import { loadConfig } from '../src/config.js';
 import { tirionEnv } from '../src/lib/proc.js';
@@ -59,6 +63,20 @@ describe('system dirs, cmd.exe, java', () => {
     expect(() => javaBinDir({ env: jh, platform: WIN, isFile: files() })).toThrow(/JAVA_HOME/);
     expect(javaBinDir({ env: { ...winEnv, PATH: 'C:\\j\\bin' }, platform: WIN, isFile: files('C:\\j\\bin\\java.exe') })).toBe('C:\\j\\bin');
     expect(() => javaBinDir({ env: winEnv, platform: WIN, isFile: files() })).toThrow(/JAVA_HOME is not set/);
+  });
+});
+
+describe.runIf(process.platform === 'win32')('real cmd.exe spawn of a .cmd in a path with spaces', () => {
+  it('runs with verbatim arguments (regression: without them cmd.exe saw escaped quotes and exited 1 in ~20 ms)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nj bin '));
+    const script = join(dir, 'fake mvn.cmd');
+    writeFileSync(script, '@echo off\r\necho args=%*\r\nexit /b 0\r\n');
+    const cmd = mvnTestCommand(script, resolveCmdExe());
+    const ok = await nodeExec(cmd.command, cmd.args, { cwd: dir, timeoutMs: 20_000, env: withPath({}, childPath({ binaries: [script] })), verbatim: true });
+    expect(ok.exitCode).toBe(0);
+    expect(ok.stdout).toContain('args=-q -B test');
+    const broken = await nodeExec(cmd.command, cmd.args, { cwd: dir, timeoutMs: 20_000, env: withPath({}, childPath({ binaries: [script] })) });
+    expect(broken.exitCode).not.toBe(0);
   });
 });
 

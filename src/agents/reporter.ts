@@ -11,7 +11,7 @@ import type { IssueOps } from '../lib/github.js';
 import { REPORT_LOG_LABEL, issueTitle, publishIssue, readFixerStateFor, readNightEvents, reportPath, writeReport } from '../lib/reportio.js';
 import type { PublishedIssue } from '../lib/reportio.js';
 import type { RunLog, RunLogEntry } from '../lib/runlog.js';
-import { parseCost } from '../lib/tirion.js';
+import { isTirionSummary, parseSummaryCost } from '../lib/tirion.js';
 import type { TirionResult } from '../lib/tirion.js';
 import { loadQueue } from './scout.js';
 import type { QueueEntry } from './scout.js';
@@ -389,8 +389,7 @@ export type IntroCheck = { readonly ok: true; readonly text: string } | { readon
 /** Cleans Tirion's answer (drops the trailing cost line) and rejects anything not grounded in `stats`. */
 export function validateIntro(raw: string, stats: NightStats): IntroCheck {
   const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== '');
-  const last = lines[lines.length - 1];
-  if (last !== undefined && last.length <= 40 && parseCost(last) !== undefined) lines.pop();
+  while (lines.length > 0 && isTirionSummary(lines[lines.length - 1] ?? '')) lines.pop();
   const text = stripQuotes(lines.join(' ')).trim();
   if (text === '') return { ok: false, reason: 'empty intro' };
   if (text.length > 900) return { ok: false, reason: 'intro is longer than 900 characters' };
@@ -413,6 +412,7 @@ export function buildIntroPrompt(stats: NightStats): string {
     '- Plain text, one paragraph: no markdown, no headings, no lists, no quotation marks around it.',
     '- Use ONLY numbers that appear in the JSON, written as digits exactly as they appear there (for example "$12.34" or "6 h 12 min"). Do not add, subtract, round, convert or estimate any number, and never spell a number out as a word.',
     '- Be honest: if anything was refused, crashed, timed out or needs the reader, say so. Do not say the night was clean, smooth or problem-free unless "problems" is 0.',
+    '- Never mention JSON field names (such as prsNeedYou or omegaCrashes); say it in plain words.',
     '- Do not run commands, read files or use any tool; answer with the paragraph only.',
     'Stats JSON:',
     JSON.stringify(stats, null, 2),
@@ -559,7 +559,7 @@ async function tirionIntro(deps: ReporterDeps, night: string, stats: NightStats)
       emit(deps, 'intro_failed', { access, error });
       return { rejected: `Tirion call failed: ${error}`, costUsd };
     }
-    const cost = parseCost(last.stdout) ?? parseCost(last.stderr);
+    const cost = parseSummaryCost(last.stdout) ?? parseSummaryCost(last.stderr);
     if (cost === undefined) emit(deps, 'cost_unparsed', 'no $ amount on the final line; counted as 0');
     else {
       costUsd += cost;

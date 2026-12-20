@@ -23,6 +23,8 @@ export interface FixerDeps {
   /** Tests run per the surefire reports written at or after `sinceMs`; undefined when there are none. */
   readonly testCount: (worktree: string, sinceMs: number) => Promise<number | undefined>;
   readonly now?: () => Date;
+  /** Override of MIN_REAL_VERIFY_MS (tests with instant fake mvn runs). */
+  readonly minVerifyMs?: number;
 }
 
 export interface FixerOptions {
@@ -32,7 +34,13 @@ export interface FixerOptions {
   readonly limit?: number;
 }
 
-export type StopReason = 'stop-file' | 'max-cost' | 'max-prs' | 'limit';
+export type StopReason = 'stop-file' | 'max-cost' | 'max-prs' | 'limit' | 'infra_error';
+
+/** Consecutive verify infrastructure errors after which the night stops. */
+export const MAX_INFRA_STREAK = 3;
+/** A failing verify faster than this never reached the tests: mvn did not really run. */
+export const MIN_REAL_VERIFY_MS = 3000;
+const LOG_TAIL_CHARS = 2000;
 
 export interface FixerSummary {
   done: number;
@@ -58,17 +66,19 @@ type AttemptResult =
   | { readonly kind: 'committed'; readonly sha: string }
   | { readonly kind: 'resolved'; readonly reason: string }
   | { readonly kind: 'refused'; readonly reason: string }
-  | { readonly kind: 'tests-failed'; readonly output: string };
+  | { readonly kind: 'tests-failed'; readonly output: string }
+  | { readonly kind: 'infra-error'; readonly reason: string };
 
 const MAX_FAILURE_CHARS = 4000;
 
 /** Pure: why the Fixer must stop before the next step, if it must. */
 export function stopReason(
   config: Pick<Config, 'stopFile' | 'maxCostUsd' | 'maxPrsPerNight'>,
-  state: Pick<FixerState, 'costUsd' | 'startedUnits'>,
+  state: Pick<FixerState, 'costUsd' | 'startedUnits' | 'infraStreak'>,
   startsNewUnit: boolean,
 ): StopReason | undefined {
   if (existsSync(config.stopFile)) return 'stop-file';
+  if ((state.infraStreak ?? 0) >= MAX_INFRA_STREAK) return 'infra_error';
   if (state.costUsd >= config.maxCostUsd) return 'max-cost';
   if (startsNewUnit && state.startedUnits.length >= config.maxPrsPerNight) return 'max-prs';
   return undefined;
@@ -223,11 +233,26 @@ async function testCountProblem(run: RunCtx, wt: string, entry: QueueEntry, star
 async function recordBaseline(run: RunCtx, wt: string, file: string): Promise<boolean> {
   const started = Date.now();
   const v = await run.deps.verify(wt);
+  const durationMs = Date.now() - started;
   const count = v.exitCode === 0 && !v.timedOut ? await run.deps.testCount(wt, started - 1000) : undefined;
-  emit(run, 'test_baseline', { file, exitCode: v.exitCode, timedOut: v.timedOut, count: count ?? null });
+  const failed = v.exitCode !== 0 || v.timedOut;
+  const infra = failed && !v.timedOut && (durationMs < (run.deps.minVerifyMs ?? MIN_REAL_VERIFY_MS) || (await run.deps.testCount(wt, started - 1000)) === undefined);
+  emit(run, 'test_baseline', { file, exitCode: v.exitCode, timedOut: v.timedOut, durationMs, count: count ?? null, ...(failed ? { output: tail(v) } : {}) });
+  noteVerify(run, infra, file);
   if (count === undefined) return false;
   run.baselines.set(file, count);
   return true;
+}
+
+const tail = (v: ExecResult): string => `${v.stdout}\n${v.stderr}`.trim().slice(-LOG_TAIL_CHARS);
+
+/** Tracks consecutive infrastructure errors in fixer.json so they survive across units. */
+function noteVerify(run: RunCtx, infra: boolean, where: string): void {
+  const before = run.state.infraStreak ?? 0;
+  if (infra) run.state.infraStreak = before + 1;
+  else delete run.state.infraStreak;
+  if (infra || before > 0) save(run);
+  if (infra) emit(run, 'verify_infra_error', { where, streak: run.state.infraStreak });
 }
 
 async function verifyAndCommit(
@@ -239,7 +264,16 @@ async function verifyAndCommit(
 ): Promise<AttemptResult> {
   const started = Date.now();
   const v = await verify(wt);
-  emit(run, 'verify', { attempt, exitCode: v.exitCode, timedOut: v.timedOut, durationMs: Date.now() - started }, entry.key);
+  const durationMs = Date.now() - started;
+  const failed = v.exitCode !== 0 || v.timedOut;
+  emit(run, 'verify', { attempt, exitCode: v.exitCode, timedOut: v.timedOut, durationMs, ...(failed ? { output: tail(v) } : {}) }, entry.key);
+  // mvn that dies in <3s or leaves no surefire reports never ran the tests: infrastructure, not the fix's fault.
+  const infra = failed && !v.timedOut && (durationMs < (run.deps.minVerifyMs ?? MIN_REAL_VERIFY_MS) || (await run.deps.testCount(wt, started - 1000)) === undefined);
+  noteVerify(run, infra, entry.file);
+  if (infra) {
+    await run.deps.git.revert(wt);
+    return { kind: 'infra-error', reason: `mvn failed in ${durationMs} ms or left no surefire reports` };
+  }
   if (v.exitCode === 0 && !v.timedOut) {
     const countProblem = await testCountProblem(run, wt, entry, started);
     if (countProblem !== undefined) {
@@ -256,6 +290,12 @@ async function verifyAndCommit(
 
 function recordOutcome(run: RunCtx, unit: WorkUnit, entry: QueueEntry, result: AttemptResult, startedMs: number, costBefore: number): void {
   const { config } = run.deps;
+  if (result.kind === 'infra-error') {
+    // The issue stays pending: it was not judged.
+    run.summary.skipped++;
+    emit(run, 'issue_outcome', { outcome: 'infra-error', reason: result.reason, durationMs: Date.now() - startedMs }, entry.key);
+    return;
+  }
   const base = { durationMs: Date.now() - startedMs, costUsd: Number((run.state.costUsd - costBefore).toFixed(4)) };
   if (result.kind === 'committed') {
     const unitState = run.state.units[unit.file];

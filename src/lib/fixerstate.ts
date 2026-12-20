@@ -29,6 +29,8 @@ export interface FixerState {
   startedUnits: string[];
   /** ISO time after which no new unit starts tonight; fixed on the first run of the night so resumes keep it. */
   windowEnd?: string;
+  /** Consecutive verify infrastructure errors (mvn never really ran); 3 stops the night. */
+  infraStreak?: number;
   units: Record<string, UnitState>;
 }
 

@@ -11,6 +11,7 @@ import { verifyUnit } from './agents/verifier.js';
 import { createFixerDeps, createNightDeps, createReporterDeps, createVerifierDeps, requireSonar } from './fixerdeps.js';
 import { runReporter, formatConsole } from './agents/reporter.js';
 import { nightKey } from './lib/fixerstate.js';
+import { resetState } from './lib/reset.js';
 import { parseFixArgs, parseNightArgs, parseReportArgs } from './lib/args.js';
 import { createRunLog } from './lib/runlog.js';
 import type { RunLog, RunLogKind } from './lib/runlog.js';
@@ -86,6 +87,9 @@ async function main(): Promise<void> {
   } else if (command === 'night') {
     const { label } = parseNightArgs(process.argv.slice(3));
     console.log(`night (${label}): ${await runNight(createNightDeps(config, runLog, label))}`);
+  } else if (command === 'reset-state') {
+    const r = resetState(config.stateDir);
+    console.log(`reset-state: ${r.requeued} queue entries back to pending, ${r.unitsCleared} unit verdicts cleared, plan and checkpoint files removed`);
   } else if (command === 'report') {
     const args = parseReportArgs(process.argv.slice(3));
     const deps = createReporterDeps(config, runLog, { intro: !args.noIntro, issue: !args.noIssue });

@@ -15,6 +15,7 @@ import type { Exec } from '../src/lib/proc.js';
 import { readNightEvents, reportPath } from '../src/lib/reportio.js';
 import { createRunLog } from '../src/lib/runlog.js';
 import type { RunLogEntry } from '../src/lib/runlog.js';
+import { parseSummaryCost } from '../src/lib/tirion.js';
 import type { TirionResult } from '../src/lib/tirion.js';
 
 const NIGHT = '2026-12-19';
@@ -199,8 +200,8 @@ describe('intro validation', () => {
 
   it('accepts text whose numbers are all in the stats, and drops the trailing cost line', () => {
     expect(validateIntro(good, stats)).toEqual({ ok: true, text: good });
-    expect(validateIntro(`${good}\n$0.03`, stats)).toEqual({ ok: true, text: good });
-    expect(validateIntro(`Good morning! The Fixer spent $0.18 tonight.\n$0.03`, stats).ok).toBe(true);
+    expect(validateIntro(`${good}\ntirion: completed in 3.1s $0.03`, stats)).toEqual({ ok: true, text: good });
+    expect(validateIntro(`Good morning! The Fixer spent $0.18 tonight.\ntirion: completed in 3.1s $0.03`, stats).ok).toBe(true);
   });
 
   it('rejects a number that is not in the stats', () => {
@@ -344,7 +345,7 @@ function reporterSetup(intro?: ReporterDeps['intro'], withIssues = true) {
 describe('runReporter: the Tirion intro', () => {
   it('uses a valid intro, writes the markdown, logs and counts the Tirion cost', async () => {
     const accesses: string[] = [];
-    const s = reporterSetup(async (_p, access) => (accesses.push(access), tirionResult(`${GOOD_INTRO}\n$0.02`)));
+    const s = reporterSetup(async (_p, access) => (accesses.push(access), tirionResult(`${GOOD_INTRO}\ntirion: completed in 3.1s $0.02`)));
     const r = await runReporter(s.deps, NIGHT);
     expect(r.introSource).toBe('tirion');
     expect(accesses).toEqual(['manual']);
@@ -357,8 +358,18 @@ describe('runReporter: the Tirion intro', () => {
     expect(tirion).toMatchObject({ step: 'reporter', agent: 'reporter', detail: { access: 'manual', costUsd: 0.02 } });
   });
 
+  it('reads the cost only from Tirion\'s summary line, never from the model text', async () => {
+    const s = reporterSetup(async () => tirionResult(`${GOOD_INTRO}\n$9.99`));
+    const r = await runReporter(s.deps, NIGHT);
+    expect(r.introCostUsd).toBe(0);
+    expect(loadFixerState(s.config.stateDir, NIGHT).costUsd).toBe(1);
+    expect(parseSummaryCost('It cost $5.00 she said\n$7.00')).toBeUndefined();
+    expect(parseSummaryCost('hi\ntirion: completed in 12s, 3 turns, $0.04')).toBe(0.04);
+    expect(buildIntroPrompt(report().stats)).toContain('field names');
+  });
+
   it('drops an intro with an invented number and uses the template; the reason is logged', async () => {
-    const s = reporterSetup(async () => tirionResult('Good morning! It fixed 42 issues overnight. Have a great day.\n$0.02'));
+    const s = reporterSetup(async () => tirionResult('Good morning! It fixed 42 issues overnight. Have a great day.\ntirion: completed in 3.1s $0.02'));
     const r = await runReporter(s.deps, NIGHT);
     expect(r.introSource).toBe('template');
     expect(r.introRejected).toContain('42');
@@ -396,7 +407,7 @@ describe('runReporter: the Tirion intro', () => {
   });
 
   it('re-running changes nothing: the Reporter\'s own log events do not feed the next report', async () => {
-    const s = reporterSetup(async () => tirionResult(`${GOOD_INTRO}\n$0.02`));
+    const s = reporterSetup(async () => tirionResult(`${GOOD_INTRO}\ntirion: completed in 3.1s $0.02`));
     const first = await runReporter(s.deps, NIGHT);
     const second = await runReporter(s.deps, NIGHT);
     // Only fixer.json's running counter moves (it correctly includes the first run's intro cost).
@@ -445,7 +456,7 @@ describe('runReporter: GitHub issue idempotency', () => {
   });
 
   it('a past night leaves fixer.json untouched', async () => {
-    const s = reporterSetup(async () => tirionResult(`${GOOD_INTRO}\n$0.02`));
+    const s = reporterSetup(async () => tirionResult(`${GOOD_INTRO}\ntirion: completed in 3.1s $0.02`));
     await runReporter(s.deps, '2026-12-01');
     expect(loadFixerState(s.config.stateDir, NIGHT).costUsd).toBe(1);
   });

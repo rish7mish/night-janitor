@@ -14,6 +14,7 @@
     "fix": "tsx src/index.ts fix",
     "night": "tsx src/index.ts night",
     "report": "tsx src/index.ts report",
+    "reset-state": "tsx src/index.ts reset-state",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

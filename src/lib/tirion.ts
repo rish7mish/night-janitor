@@ -78,6 +78,20 @@ export function parseCost(output: string): number | undefined {
   return m?.[1] === undefined ? undefined : Number(m[1]);
 }
 
+const SUMMARY_LINE = /^tirion: completed in .*\$\s*(\d+(?:\.\d+)?)\s*$/i;
+
+/** True for Tirion's own summary line (`tirion: completed in 12s ... $0.04`). */
+export const isTirionSummary = (line: string): boolean => /^tirion: completed in /i.test(line.trim());
+
+/** Cost from Tirion's own summary line only; text the model wrote can never set it. */
+export function parseSummaryCost(output: string): number | undefined {
+  for (const line of output.split(/\r?\n/).reverse()) {
+    const m = SUMMARY_LINE.exec(line.trim());
+    if (m?.[1] !== undefined) return Number(m[1]);
+  }
+  return undefined;
+}
+
 /** NOT_PRESENT counts only near the end of the output, so an echoed prompt cannot trigger it. */
 export function saysNotPresent(output: string): boolean {
   return lastLines(output, 5).some((l) => /\bNOT_PRESENT\b/.test(l));

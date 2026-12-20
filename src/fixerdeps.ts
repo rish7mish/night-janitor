@@ -51,7 +51,7 @@ export function createFixerDeps(config: Config, runLog: RunLog): FixerDeps {
     runLog,
     git: createGit(nodeExec, repo, gitEnv, 'origin/main', { name: config.gitName, email: config.gitEmail }, gitBin),
     tirion: createTirionRunner({ ...config, tirionBin }, process.env, childPath({ binaries: [tirionBin, gitBin] })),
-    verify: (worktree) => nodeExec(mvn.command, mvn.args, { cwd: worktree, timeoutMs: config.mvnTimeoutMs, env: mvnEnv }),
+    verify: (worktree) => nodeExec(mvn.command, mvn.args, { cwd: worktree, timeoutMs: config.mvnTimeoutMs, env: mvnEnv, verbatim: true }),
     testCount: async (worktree, sinceMs) => countSurefireTests(worktree, sinceMs),
   };
 }
@@ -122,6 +122,36 @@ export function createReporterDeps(config: Config, runLog: RunLog, opts: { intro
   };
 }
 
+/**
+ * Preflight: `mvn test` once on a clean detached origin/main worktree. Throws (with the tail of mvn's output)
+ * when it fails, so the night aborts before any Tirion call.
+ */
+async function preflightMvn(config: Config, fixer: FixerDeps, runLog: RunLog): Promise<void> {
+  const repo = requireTargetRepo(config);
+  const gitBin = resolveTool('git', config);
+  const env = toolEnvFor([gitBin]);
+  const git = async (args: string[]): Promise<void> => {
+    const r = await nodeExec(gitBin, args, { cwd: repo, timeoutMs: 120_000, env });
+    if (r.exitCode !== 0) throw new Error(`preflight: git ${args[0] ?? ''} failed: ${r.stderr.trim().slice(0, 300)}`);
+  };
+  const wt = resolve(config.worktreesDir, '_preflight');
+  await fixer.git.verifyOrigin();
+  await fixer.git.fetchOrigin();
+  await nodeExec(gitBin, ['worktree', 'remove', '--force', wt], { cwd: repo, timeoutMs: 60_000, env });
+  await git(['worktree', 'prune']);
+  await git(['worktree', 'add', '--detach', wt, fixer.git.baseRef]);
+  try {
+    const started = Date.now();
+    const v = await fixer.verify(wt);
+    const ok = v.exitCode === 0 && !v.timedOut;
+    const output = `${v.stdout}\n${v.stderr}`.trim().slice(-2000);
+    runLog.log({ step: 'night', agent: 'workflow', event: 'preflight', detail: { ok, exitCode: v.exitCode, timedOut: v.timedOut, durationMs: Date.now() - started, ...(ok ? {} : { output }) } });
+    if (!ok) throw new Error(`preflight: mvn test fails on a clean ${fixer.git.baseRef} worktree (exit ${v.exitCode}):\n${output}`);
+  } finally {
+    await nodeExec(gitBin, ['worktree', 'remove', '--force', wt], { cwd: repo, timeoutMs: 60_000, env });
+  }
+}
+
 export function createNightDeps(config: Config, runLog: RunLog, label: string = REPORT_LOG_LABEL): NightDeps {
   const sonar = requireSonar(config);
   const fixer = createFixerDeps(config, runLog);
@@ -129,6 +159,7 @@ export function createNightDeps(config: Config, runLog: RunLog, label: string = 
   return {
     config,
     runLog,
+    preflight: () => preflightMvn(config, fixer, runLog),
     async scoutAndPlan(phase) {
       // The test phase runs the Scout again with the test tier switched on, whatever ENABLE_TEST_TIER says.
       const scoutConfig = phase === 'test' ? { ...config, ruleTiers: buildTiers(true) } : config;

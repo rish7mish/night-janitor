@@ -16,6 +16,8 @@ export interface ExecOptions {
   readonly env?: Record<string, string>;
   /** Needed on Windows for .cmd programs such as mvn.cmd. Only use with fixed arguments. */
   readonly shell?: boolean;
+  /** Windows: pass the arguments to the program exactly as given (cmd.exe /s /c "..." needs its own quotes intact). */
+  readonly verbatim?: boolean;
 }
 
 export type Exec = (command: string, args: readonly string[], opts: ExecOptions) => Promise<ExecResult>;
@@ -82,6 +84,7 @@ export const nodeExec: Exec = (command, args, opts) =>
       cwd: opts.cwd,
       ...(opts.env === undefined ? {} : { env: opts.env }),
       shell: opts.shell ?? false,
+      ...(opts.verbatim === true ? { windowsVerbatimArguments: true } : {}),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });

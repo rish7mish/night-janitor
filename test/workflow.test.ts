@@ -8,7 +8,7 @@ import { createRunLog } from '../src/lib/runlog.js';
 import { PHASE_PREFIX, loadPlan, planUnits, remainingPlan, savePlan } from '../src/plan.js';
 import type { Phase } from '../src/plan.js';
 import type { QueueEntry } from '../src/agents/scout.js';
-import { buildUnitsWorkflow, runNight, runUnits } from '../src/workflow.js';
+import { buildUnitsWorkflow, maxSuperstepsFor, runNight, runUnits } from '../src/workflow.js';
 import type { NightDeps, UnitsDeps } from '../src/workflow.js';
 
 const A = 'src/main/java/A.java';
@@ -117,6 +117,43 @@ describe('units workflow on real Omega', () => {
     savePlan(s.config.stateDir, { units: [] });
     expect(await runUnits(s.deps)).toBe('succeeded');
     expect(s.calls).toEqual([]);
+  });
+});
+
+describe('superstep limit', () => {
+  it('sizes the limit from the graph: 2 per unit plus a margin', () => {
+    expect(maxSuperstepsFor(0)).toBeGreaterThanOrEqual(20);
+    expect(maxSuperstepsFor(120)).toBe(260);
+  });
+
+  it('runs a 120-unit plan to the end (Omega\'s default limit of 64 would fail it)', async () => {
+    const s = setup();
+    const units = Array.from({ length: 120 }, (_, i) => ({ file: `src/main/java/U${i}.java`, slug: `U${i}` }));
+    savePlan(s.config.stateDir, { units });
+    expect(await runUnits(s.deps)).toBe('succeeded');
+    expect(s.calls).toHaveLength(240);
+    expect(s.events().map((e) => e.event)).not.toContain('omega_workflow_failed');
+  });
+});
+
+describe('preflight', () => {
+  it('a failing preflight aborts the night before the Scout or any fix', async () => {
+    const s = setup();
+    let scouted = false;
+    const deps: NightDeps = {
+      ...s.deps,
+      async scoutAndPlan() {
+        scouted = true;
+        return {};
+      },
+      async preflight() {
+        throw new Error('mvn test fails on clean origin/main');
+      },
+    };
+    expect(await runNight(deps)).toBe('infra_error');
+    expect(scouted).toBe(false);
+    expect(s.calls).toEqual([]);
+    expect(s.events().find((e) => e.event === 'preflight_failed')?.detail['error']).toContain('mvn test fails');
   });
 });
 
