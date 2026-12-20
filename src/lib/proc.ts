@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { win32 } from 'node:path';
 import type { Env } from '../config.js';
 
 export interface ExecResult {
@@ -32,12 +33,14 @@ function definedEntries(parent: Env): [string, string][] {
 }
 
 /** Strict allowlist for Tirion: PATH, LOCALAPPDATA, APPDATA, USERPROFILE, TEMP, SystemRoot, TIRION_*. */
-export function tirionEnv(parent: Env): Record<string, string> {
+export function tirionEnv(parent: Env, safePath?: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of definedEntries(parent)) {
     const upper = k.toUpperCase();
+    if (safePath !== undefined && upper === 'PATH') continue;
     if (TIRION_ALLOWED.has(upper) || upper.startsWith('TIRION_')) out[k] = v;
   }
+  if (safePath !== undefined) out['PATH'] = safePath;
   return out;
 }
 
@@ -50,15 +53,21 @@ export function toolEnv(parent: Env): Record<string, string> {
   return out;
 }
 
-/** Constant mvn command. On Windows mvn is a .cmd file, so it goes through cmd.exe with a fixed string (no shell:true, no input). */
-export function mvnTestCommand(platform: string = process.platform): { command: string; args: string[] } {
-  if (platform === 'win32') return { command: 'cmd.exe', args: ['/d', '/s', '/c', 'mvn -q -B test'] };
-  return { command: 'mvn', args: ['-q', '-B', 'test'] };
+/**
+ * mvn command by absolute path. On Windows mvn is a .cmd file, so it goes through the absolute cmd.exe with a
+ * fixed string around the resolved mvn path (no shell:true, no input).
+ */
+export function mvnTestCommand(mvn: string, cmdExe: string | undefined, platform: string = process.platform): { command: string; args: string[] } {
+  if (platform !== 'win32') return { command: mvn, args: ['-q', '-B', 'test'] };
+  if (cmdExe === undefined) throw new Error('cmd.exe path is required to run mvn on Windows');
+  if (/["%&^|<>]/.test(mvn)) throw new Error(`MVN_BIN path contains a character cmd.exe would interpret: ${mvn}`);
+  return { command: cmdExe, args: ['/d', '/s', '/c', `""${mvn}" -q -B test"`] };
 }
 
 function killTree(child: ChildProcess): void {
   if (child.pid !== undefined && process.platform === 'win32') {
-    spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    const root = process.env['SystemRoot'] ?? process.env['windir'] ?? 'C:\\Windows';
+    spawn(win32.join(root, 'System32', 'taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
   } else {
     child.kill('SIGKILL');
   }

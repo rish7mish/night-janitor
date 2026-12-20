@@ -29,7 +29,11 @@ export interface Config {
   readonly verifyTimeoutMs: number;
   readonly gitName: string;
   readonly gitEmail: string;
+  /** Program names or absolute paths; resolved to absolute paths once at startup (see lib/bins.ts). */
   readonly tirionBin: string;
+  readonly gitBin: string;
+  readonly mvnBin: string;
+  readonly ghBin: string;
   readonly tirionModel: string;
   /** Model for the retry after a test failure; defaults to tirionModel. */
   readonly tirionRetryModel: string;
@@ -101,7 +105,10 @@ export function loadConfig(env: Env = process.env): Config {
     verifyTimeoutMs: positiveNumber(env['VERIFY_TIMEOUT_MS'], 1_200_000, 'VERIFY_TIMEOUT_MS'),
     gitName: env['JANITOR_GIT_NAME'] ?? 'Night Janitor',
     gitEmail: env['JANITOR_GIT_EMAIL'] ?? '159567093+rish7mish@users.noreply.github.com',
-    tirionBin: env['FIXER_TIRION_BIN'] ?? 'tirion',
+    tirionBin: env['FIXER_TIRION_BIN'] || 'tirion',
+    gitBin: env['GIT_BIN'] || 'git',
+    mvnBin: env['MVN_BIN'] || 'mvn',
+    ghBin: env['GH_BIN'] || 'gh',
     tirionModel,
     tirionRetryModel: env['FIXER_TIRION_RETRY_MODEL'] || tirionModel,
     tirionProviderProfile: env['FIXER_TIRION_PROVIDER_PROFILE'] ?? '',

@@ -57,9 +57,9 @@ export interface PushOps {
   push(branch: string): Promise<void>;
 }
 
-export function createPushOps(exec: Exec, repoPath: string, env: Record<string, string>, baseRef = 'origin/main'): PushOps {
+export function createPushOps(exec: Exec, repoPath: string, env: Record<string, string>, baseRef = 'origin/main', gitBin = 'git'): PushOps {
   const git = async (args: string[]): Promise<string> => {
-    const r = await exec('git', args, { cwd: repoPath, timeoutMs: 120_000, env });
+    const r = await exec(gitBin, args, { cwd: repoPath, timeoutMs: 120_000, env });
     if (r.exitCode !== 0) throw new Error(`git ${args[0] ?? ''} failed: ${r.stderr.trim().slice(0, 300)}`);
     return r.stdout;
   };
@@ -82,20 +82,25 @@ export interface GitIdentity {
   readonly email: string;
 }
 
+const DEFAULT_IDENTITY: GitIdentity = { name: 'Night Janitor', email: '159567093+rish7mish@users.noreply.github.com' };
+
+/** `gitBin` is the absolute path to git (resolved once at startup); the bare name is only for tests. */
 export function createGit(
   exec: Exec,
   repoPath: string,
   env: Record<string, string>,
   baseRef = 'origin/main',
-  identity: GitIdentity = { name: 'Night Janitor', email: '159567093+rish7mish@users.noreply.github.com' },
+  identity?: GitIdentity,
+  gitBin = 'git',
 ): GitOps {
+  const who = identity ?? DEFAULT_IDENTITY;
   const git = async (cwd: string, args: string[]): Promise<string> => {
-    const r = await exec('git', args, { cwd, timeoutMs: 120_000, env });
+    const r = await exec(gitBin, args, { cwd, timeoutMs: 120_000, env });
     if (r.exitCode !== 0) throw new Error(`git ${args[0] ?? ''} failed: ${r.stderr.trim().slice(0, 300)}`);
     return r.stdout;
   };
   const branchExists = async (branch: string): Promise<boolean> => {
-    const r = await exec('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: repoPath, timeoutMs: 30_000, env });
+    const r = await exec(gitBin, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: repoPath, timeoutMs: 30_000, env });
     return r.exitCode === 0;
   };
   const head = async (wt: string): Promise<string> => (await git(wt, ['rev-parse', 'HEAD'])).trim();
@@ -124,7 +129,7 @@ export function createGit(
       return git(wt, ['log', '-1', '--format=%B']);
     },
     async isAncestor(wt, sha) {
-      const r = await exec('git', ['merge-base', '--is-ancestor', sha, 'HEAD'], { cwd: wt, timeoutMs: 30_000, env });
+      const r = await exec(gitBin, ['merge-base', '--is-ancestor', sha, 'HEAD'], { cwd: wt, timeoutMs: 30_000, env });
       return r.exitCode === 0;
     },
     resetTo,
@@ -141,7 +146,7 @@ export function createGit(
     },
     async commit(wt, file, message) {
       await git(wt, ['add', '--', file]);
-      await git(wt, ['-c', `user.name=${identity.name}`, '-c', `user.email=${identity.email}`, 'commit', '-m', message]);
+      await git(wt, ['-c', `user.name=${who.name}`, '-c', `user.email=${who.email}`, 'commit', '-m', message]);
       return head(wt);
     },
   };

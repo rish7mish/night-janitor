@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { buildIntroPrompt, computeReport, plainIntro, renderReport, runReporter, validateIntro } from '../src/agents/reporter.js';
+import { buildIntroPrompt, computeReport, plainIntro, renderReport, runReporter, stripQuotes, validateIntro } from '../src/agents/reporter.js';
 import type { ReporterDeps } from '../src/agents/reporter.js';
 import { saveQueue } from '../src/agents/scout.js';
 import type { QueueEntry } from '../src/agents/scout.js';
@@ -231,6 +231,31 @@ describe('intro validation', () => {
   it('the plain template uses only stats numbers', () => {
     const allowed = new Set(JSON.stringify(stats).match(/\d+(?:\.\d+)?/g)?.map(Number));
     for (const n of plainIntro(stats).match(/\d+(?:\.\d+)?/g)?.map(Number) ?? []) expect(allowed.has(n)).toBe(true);
+  });
+});
+
+describe('intro validation: no super-linear regex (S8786)', () => {
+  const stats = report().stats;
+
+  it('stripQuotes keeps the old behaviour', () => {
+    expect(stripQuotes('"hi"')).toBe('hi');
+    expect(stripQuotes('`\'hi there\'`')).toBe('hi there');
+    expect(stripQuotes('say "hi" now')).toBe('say "hi" now');
+    expect(stripQuotes('"""')).toBe('');
+    expect(stripQuotes('')).toBe('');
+  });
+
+  it('long adversarial inputs finish quickly', () => {
+    const n = 200_000;
+    const inputs = [`a${'"'.repeat(n)}b`, `${'"'.repeat(n)}a${'"'.repeat(n)}`, `${'\'`'.repeat(n)}x ${'"'.repeat(n)}y`, '"'.repeat(n)];
+    const t0 = Date.now();
+    for (const s of inputs) {
+      stripQuotes(s);
+      expect(validateIntro(s, stats).ok).toBe(false);
+    }
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(stripQuotes(`a${'"'.repeat(n)}b`)).toHaveLength(n + 2);
+    expect(stripQuotes(`${'"'.repeat(n)}a${'"'.repeat(n)}`)).toBe('a');
   });
 });
 

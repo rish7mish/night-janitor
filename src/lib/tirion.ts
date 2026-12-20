@@ -87,6 +87,7 @@ export function saysNotPresent(output: string): boolean {
 export function createTirionRunner(
   config: Pick<Config, 'tirionBin' | 'tirionModel' | 'tirionProviderProfile' | 'tirionTimeoutMs'>,
   parentEnv: Env = process.env,
+  safePath?: string,
 ): TirionRunner {
   const runner = new CommandSubagentRunner();
   return async (worktree, prompt, opts) => {
@@ -94,7 +95,7 @@ export function createTirionRunner(
       mode: 'local',
       root: worktree,
       inheritEnv: false,
-      env: tirionEnv(parentEnv),
+      env: tirionEnv(parentEnv, safePath),
       tempDirectory: 'shared',
       timeoutMs: config.tirionTimeoutMs,
     });

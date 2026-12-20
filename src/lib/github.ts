@@ -40,18 +40,18 @@ export function parseIssueUrl(text: string): { number: number; url: string } {
   return { number: Number(m[2]), url: m[1] };
 }
 
-function ghRunner(exec: Exec, cwd: string, env: Record<string, string>, repo: string) {
+function ghRunner(exec: Exec, cwd: string, env: Record<string, string>, repo: string, ghBin: string) {
   assertForkOnly(repo);
   return async (args: string[]): Promise<string> => {
-    const r = await exec('gh', args, { cwd, timeoutMs: 120_000, env });
+    const r = await exec(ghBin, args, { cwd, timeoutMs: 120_000, env });
     if (r.exitCode !== 0) throw new Error(`gh ${args.slice(0, 2).join(' ')} failed: ${r.stderr.trim().slice(0, 300)}`);
     return r.stdout;
   };
 }
 
 /** Every command carries --repo explicitly, and only for the fork. */
-export function createGhIssues(exec: Exec, cwd: string, env: Record<string, string>, repo: string = FORK_REPO): IssueOps {
-  const gh = ghRunner(exec, cwd, env, repo);
+export function createGhIssues(exec: Exec, cwd: string, env: Record<string, string>, repo: string = FORK_REPO, ghBin = 'gh'): IssueOps {
+  const gh = ghRunner(exec, cwd, env, repo, ghBin);
   return {
     async findIssue(title) {
       // A plain recent-issues listing, not `--search`: the search index lags and would let a re-run create a duplicate.
@@ -70,8 +70,8 @@ export function createGhIssues(exec: Exec, cwd: string, env: Record<string, stri
 }
 
 /** Every command carries --repo explicitly: on forks gh would otherwise default to upstream. */
-export function createGh(exec: Exec, cwd: string, env: Record<string, string>, repo: string = FORK_REPO): GhOps {
-  const gh = ghRunner(exec, cwd, env, repo);
+export function createGh(exec: Exec, cwd: string, env: Record<string, string>, repo: string = FORK_REPO, ghBin = 'gh'): GhOps {
+  const gh = ghRunner(exec, cwd, env, repo, ghBin);
   return {
     async findOpenPr(branch) {
       const out = await gh(['pr', 'list', '--repo', repo, '--head', branch, '--state', 'open', '--json', 'number,url']);

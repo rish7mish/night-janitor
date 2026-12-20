@@ -13,6 +13,7 @@ import { REPORT_LOG_LABEL } from './lib/reportio.js';
 import { formatConsole as formatReportConsole, runReporter } from './agents/reporter.js';
 import type { ReporterDeps } from './agents/reporter.js';
 import { resolve } from 'node:path';
+import { childPath, resolveCmdExe, resolveTool, withPath } from './lib/bins.js';
 import { mvnTestCommand, nodeExec, toolEnv } from './lib/proc.js';
 import type { RunLog } from './lib/runlog.js';
 import { SonarClient } from './lib/sonar.js';
@@ -21,17 +22,36 @@ import { countSurefireTests } from './lib/surefire.js';
 import { PHASE_PREFIX, planUnits, savePlan } from './plan.js';
 import type { NightDeps } from './workflow.js';
 
-/** Real wiring: git and mvn get the parent env minus tokens; Tirion gets the strict allowlist. */
+/** The parent env minus tokens, with PATH rebuilt from the given resolved programs only. */
+function toolEnvFor(binaries: readonly string[], java = false): Record<string, string> {
+  return withPath(toolEnv(process.env), childPath({ binaries, java }));
+}
+
+/** Same, for gh: keeps its own login (GH_TOKEN etc.) but never SONAR_TOKEN. */
+function ghEnvFor(binaries: readonly string[]): Record<string, string> {
+  const parent = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined && e[0] !== 'SONAR_TOKEN'));
+  return withPath(parent, childPath({ binaries }));
+}
+
+/**
+ * Real wiring: every program is resolved to an absolute path now (fails fast if missing). git and mvn get the
+ * parent env minus tokens, Tirion the strict allowlist; none of them inherits the parent PATH.
+ */
 export function createFixerDeps(config: Config, runLog: RunLog): FixerDeps {
   const repo = requireTargetRepo(config);
-  const env = toolEnv(process.env);
-  const mvn = mvnTestCommand();
+  const gitBin = resolveTool('git', config);
+  const mvnBin = resolveTool('mvn', config);
+  const tirionBin = resolveTool('tirion', config);
+  const cmdExe = process.platform === 'win32' ? resolveCmdExe() : undefined;
+  const gitEnv = toolEnvFor([gitBin]);
+  const mvnEnv = toolEnvFor([mvnBin], true);
+  const mvn = mvnTestCommand(mvnBin, cmdExe);
   return {
     config,
     runLog,
-    git: createGit(nodeExec, repo, env, 'origin/main', { name: config.gitName, email: config.gitEmail }),
-    tirion: createTirionRunner(config),
-    verify: (worktree) => nodeExec(mvn.command, mvn.args, { cwd: worktree, timeoutMs: config.mvnTimeoutMs, env }),
+    git: createGit(nodeExec, repo, gitEnv, 'origin/main', { name: config.gitName, email: config.gitEmail }, gitBin),
+    tirion: createTirionRunner({ ...config, tirionBin }, process.env, childPath({ binaries: [tirionBin, gitBin] })),
+    verify: (worktree) => nodeExec(mvn.command, mvn.args, { cwd: worktree, timeoutMs: config.mvnTimeoutMs, env: mvnEnv }),
     testCount: async (worktree, sinceMs) => countSurefireTests(worktree, sinceMs),
   };
 }
@@ -52,23 +72,27 @@ function sonarPrApi(client: SonarClient, project: string): SonarPrApi {
 /** Verifier wiring. git and gh never see SONAR_TOKEN; gh keeps its own login (GH_TOKEN etc.) from the parent env. */
 export function createVerifierDeps(config: Config, runLog: RunLog, sonar: SonarClient): VerifierDeps {
   const repo = requireTargetRepo(config);
-  const gitEnv = toolEnv(process.env);
-  const ghEnv = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined && e[0] !== 'SONAR_TOKEN'));
+  const gitBin = resolveTool('git', config);
+  const ghBin = resolveTool('gh', config);
+  const gitEnv = toolEnvFor([gitBin]);
+  const ghEnv = ghEnvFor([ghBin, gitBin]);
   return {
     config,
     runLog,
-    git: createGit(nodeExec, repo, gitEnv, 'origin/main', { name: config.gitName, email: config.gitEmail }),
-    push: createPushOps(nodeExec, repo, gitEnv),
-    gh: createGh(nodeExec, repo, ghEnv, config.forkRepo),
+    git: createGit(nodeExec, repo, gitEnv, 'origin/main', { name: config.gitName, email: config.gitEmail }, gitBin),
+    push: createPushOps(nodeExec, repo, gitEnv, 'origin/main', gitBin),
+    gh: createGh(nodeExec, repo, ghEnv, config.forkRepo, ghBin),
     sonar: sonarPrApi(sonar, config.sonarProject),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     now: () => Date.now(),
   };
 }
 
+/** The Reporter's programs are resolved at startup (not at dawn), so a missing gh or tirion fails the night before it begins. */
 function reportNight(config: Config, runLog: RunLog): (night: string) => Promise<void> {
+  const deps = createReporterDeps(config, runLog, { intro: true, issue: true });
   return async (night) => {
-    const result = await runReporter(createReporterDeps(config, runLog, { intro: true, issue: true }), night);
+    const result = await runReporter(deps, night);
     console.log(formatReportConsole(result));
   };
 }
@@ -78,13 +102,23 @@ function reportNight(config: Config, runLog: RunLog): (night: string) => Promise
  * edit); gh never sees SONAR_TOKEN and always targets the fork explicitly.
  */
 export function createReporterDeps(config: Config, runLog: RunLog, opts: { intro: boolean; issue: boolean }): ReporterDeps {
-  const ghEnv = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined && e[0] !== 'SONAR_TOKEN'));
-  const tirion = createTirionRunner(config);
+  let intro: ReporterDeps['intro'];
+  if (opts.intro) {
+    const tirionBin = resolveTool('tirion', config);
+    const tirion = createTirionRunner({ ...config, tirionBin }, process.env, childPath({ binaries: [tirionBin] }));
+    intro = (prompt, access) => tirion(resolve(config.runsDir), prompt, { access });
+  }
+  let issues: ReporterDeps['issues'];
+  if (opts.issue) {
+    const ghBin = resolveTool('gh', config);
+    const gitBin = resolveTool('git', config);
+    issues = createGhIssues(nodeExec, process.cwd(), ghEnvFor([ghBin, gitBin]), config.forkRepo, ghBin);
+  }
   return {
     config,
     runLog,
-    ...(opts.intro ? { intro: (prompt: string, access: 'manual' | 'workspace') => tirion(resolve(config.runsDir), prompt, { access }) } : {}),
-    ...(opts.issue ? { issues: createGhIssues(nodeExec, process.cwd(), ghEnv, config.forkRepo) } : {}),
+    ...(intro === undefined ? {} : { intro }),
+    ...(issues === undefined ? {} : { issues }),
   };
 }
 

@@ -254,8 +254,11 @@ describe('github, title, body, mvn', () => {
   });
 
   it('mvn uses a constant command and never a shell option', () => {
-    expect(mvnTestCommand('win32')).toEqual({ command: 'cmd.exe', args: ['/d', '/s', '/c', 'mvn -q -B test'] });
-    expect(mvnTestCommand('linux')).toEqual({ command: 'mvn', args: ['-q', '-B', 'test'] });
+    const cmd = 'C:\\Windows\\System32\\cmd.exe';
+    expect(mvnTestCommand('C:\\m\\bin\\mvn.cmd', cmd, 'win32')).toEqual({ command: cmd, args: ['/d', '/s', '/c', '""C:\\m\\bin\\mvn.cmd" -q -B test"'] });
+    expect(mvnTestCommand('/opt/mvn/bin/mvn', undefined, 'linux')).toEqual({ command: '/opt/mvn/bin/mvn', args: ['-q', '-B', 'test'] });
+    expect(() => mvnTestCommand('C:\\m&calc\\mvn.cmd', cmd, 'win32')).toThrow(/interpret/);
+    expect(() => mvnTestCommand('C:\\m\\mvn.cmd', undefined, 'win32')).toThrow(/cmd.exe/);
   });
 
   it('queue keeps costUsd of done entries', () => {

@@ -373,6 +373,17 @@ export function numbersIn(text: string): number[] {
 const NUMBER_WORDS = /\b(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|dozen)\b/i;
 const ROSY = /\b(no (problems?|issues?|failures?)|flawless(ly)?|perfect(ly)?|smooth(ly)?|without (a )?(hitch|problem|issue)s?)\b/i;
 
+const QUOTE_CHARS = '"\'`';
+
+/** Removes quote characters from both ends. A linear scan: a regex like /["']+$/ backtracks quadratically on long runs. */
+export function stripQuotes(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && QUOTE_CHARS.includes(text.charAt(start))) start++;
+  while (end > start && QUOTE_CHARS.includes(text.charAt(end - 1))) end--;
+  return text.slice(start, end);
+}
+
 export type IntroCheck = { readonly ok: true; readonly text: string } | { readonly ok: false; readonly reason: string };
 
 /** Cleans Tirion's answer (drops the trailing cost line) and rejects anything not grounded in `stats`. */
@@ -380,7 +391,7 @@ export function validateIntro(raw: string, stats: NightStats): IntroCheck {
   const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== '');
   const last = lines[lines.length - 1];
   if (last !== undefined && last.length <= 40 && parseCost(last) !== undefined) lines.pop();
-  const text = lines.join(' ').replace(/^["'`]+|["'`]+$/g, '').trim();
+  const text = stripQuotes(lines.join(' ')).trim();
   if (text === '') return { ok: false, reason: 'empty intro' };
   if (text.length > 900) return { ok: false, reason: 'intro is longer than 900 characters' };
   const sentences = text.split(/(?<=[.!?])\s+/).length;
