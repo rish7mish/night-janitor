@@ -253,7 +253,7 @@ describe('superstep limit', () => {
     expect(await runUnits(s.deps)).toBe('succeeded');
     expect(s.calls).toHaveLength(240);
     expect(s.events().map((e) => e.event)).not.toContain('omega_workflow_failed');
-  });
+  }, 60_000); // 240 journaled tool steps write to disk
 });
 
 describe('preflight', () => {
