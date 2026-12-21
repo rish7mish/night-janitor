@@ -106,7 +106,31 @@ Create a `STOP` file in the repo root to halt the run.
 
 ## Night 1 results
 
-_To be filled in after the first overnight run._
+Night 1 ran commit `9865a2d`; tag `night1-verified` adds only the reworded morning report (Reporter wording, no fixer changes).
+
+- **Duration:** 6 h 44 min unattended (18:37-01:21 IST), one process, 0 crashes.
+- **Fixed:** 487 issues (main 108 / test 357 / reserve 22).
+- **Verified:** 113 files passed the SonarQube PR gate; 114 PRs ready, 0 needing a human.
+- **Cost:** $1.73 total.
+- **Stopped at** the 150-PR safety cap.
+- **Declined by safety guards:** 335 changes (51 assert/fail, 282 comment-only, 1 line window, 1 NOT_PRESENT contradiction).
+
+Morning report: https://github.com/rish7mish/joda-time/issues/125 - run log: `runs/2026-12-20-night.jsonl`.
+
+## How we use Omega
+
+- **Per-file steps:** the night is a graph of `fix_<slug>` / `verify_<slug>` tool steps, built from a frozen `plan.json`.
+- **Checkpoints and resume:** Omega checkpoints after every superstep. After a crash the supervisor restarts the night and it resumes from the checkpoint.
+- **Durable tool journal:** a per-phase `FileOmegaDurableTaskJournalStore` under `state/`. Its keys include the superstep and attempt, and the steps are marked idempotent. A resume replays finished steps and never re-runs them. The `OMEGA_WORKFLOW_TOOL_JOURNAL_ABSENT` warning is gone.
+- **SonarQube follow-up as Omega routing:** when SonarQube reports new fixable issues, `verify_X` returns an `omegaCommand` with `goto` `fix_X`, on a bounded loop edge (`maxPasses` 3).
+- **Dynamic `maxSupersteps`:** sized from the number of units plus follow-up headroom.
+- **Evidence:** `runs/2026-12-21-rehearsal.jsonl` (kill -> `RESUME from superstep=6`).
+
+## Known limitations
+
+- The reserve (comment-only) phase is mostly declined: joda writes empty blocks on one line (`{}`), which can't get a comment without changing the line.
+- The follow-up loop as Omega routing is covered by tests; follow-ups are rare: 1 of 113 PRs on Night 1 (PR #70, 2 extra fixes in 1 round).
+- 114 PRs a night is a lot to review, so `MAX_PRS_PER_NIGHT` is configurable.
 
 ## License
 
