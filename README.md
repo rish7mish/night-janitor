@@ -5,6 +5,23 @@
 
 **Night Janitor - an overnight agent that fixes safe SonarQube issues and opens draft PRs, built with Tirion and Omega.**
 
+## Night 1 results
+
+![Night 1 replay](docs/replay.gif)
+
+Night 1 replayed with `npm run watch` (main + test phases, 5 h 13 min in about 40 s). Full night including the reserve phase: 6 h 44 min, 487 fixed.
+
+Night 1 ran commit `9865a2d`; tag `night1-verified` adds only the reworded morning report (Reporter wording, no fixer changes).
+
+- **Duration:** 6 h 44 min unattended (18:37-01:21 IST), one process, 0 crashes.
+- **Fixed:** 487 issues (main 108 / test 357 / reserve 22).
+- **Verified:** 113 files passed the SonarQube PR gate; 114 PRs ready, 0 needing a human.
+- **Cost:** $1.73 total.
+- **Stopped at** the 150-PR safety cap.
+- **Declined by safety guards:** 335 changes (51 assert/fail, 282 comment-only, 1 line window, 1 NOT_PRESENT contradiction).
+
+Morning report: https://github.com/rish7mish/joda-time/issues/125 - run log: `runs/2026-12-20-night.jsonl`.
+
 ## What it does
 
 Every night it works through safe SonarQube issues in the fork `rish7mish/joda-time` (Java 8, Maven).
@@ -75,6 +92,8 @@ S2871, S4036, S8786 and S7737 were flagged on this repo and fixed: S2871 in `065
 
 Tirion was the main tool used to build this repo, and it is also the fixer at runtime.
 
+Tirion also talks to SonarQube Cloud through the SonarQube MCP server (quality gate and issue queries during development).
+
 ## Run it
 
 Prerequisites: Node 20+, a JDK that builds joda-time (it targets Java 8), Maven, `gh` (GitHub CLI), `tirion`.
@@ -85,6 +104,8 @@ copy .env.example .env                        # set SONAR_TOKEN, TARGET_REPO_PAT
 npm run night:supervised                      # night run with auto-restart (recommended)
 npm run night                                 # same run, no supervisor
 npm run reset-state                           # clear state for a fresh run
+npm run watch                                 # live view of the running night
+npm run watch -- --replay runs/2026-12-20-night.jsonl --phases main,test --speed 1200   # replay a past night
 npm run report -- --date 2026-12-19           # rebuild a morning report (--no-issue, --no-intro)
 ```
 
@@ -103,19 +124,6 @@ Create a `STOP` file in the repo root to halt the run.
 - SonarQube Cloud: issue source and quality gate
 - GitHub CLI: pushes and draft PRs
 - Claude Code: supporting tool (initial spike, pre-publish review, debugging)
-
-## Night 1 results
-
-Night 1 ran commit `9865a2d`; tag `night1-verified` adds only the reworded morning report (Reporter wording, no fixer changes).
-
-- **Duration:** 6 h 44 min unattended (18:37-01:21 IST), one process, 0 crashes.
-- **Fixed:** 487 issues (main 108 / test 357 / reserve 22).
-- **Verified:** 113 files passed the SonarQube PR gate; 114 PRs ready, 0 needing a human.
-- **Cost:** $1.73 total.
-- **Stopped at** the 150-PR safety cap.
-- **Declined by safety guards:** 335 changes (51 assert/fail, 282 comment-only, 1 line window, 1 NOT_PRESENT contradiction).
-
-Morning report: https://github.com/rish7mish/joda-time/issues/125 - run log: `runs/2026-12-20-night.jsonl`.
 
 ## How we use Omega
 
