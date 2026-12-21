@@ -43,6 +43,32 @@ export interface PrInfo {
   readonly reason?: string;
 }
 
+/** Which safety guard declined a fix; `other` covers the remaining checks (test count, other file, size limit...). */
+export type GuardKind = 'assertFail' | 'commentOnly' | 'lineWindow' | 'notPresentChanged' | 'other';
+
+export const GUARD_LABELS: Readonly<Record<GuardKind, string>> = {
+  assertFail: 'assert/fail guard on test files',
+  commentOnly: 'comment-only guard for the reserve phase',
+  lineWindow: 'line window (change too far from the issue line)',
+  notPresentChanged: 'Tirion said NOT_PRESENT but changed files',
+  other: 'other checks (test count, other file touched, size limit)',
+};
+
+/** Classifies a refusal reason by the guard that produced it (see diffguard.ts and fixer.ts). */
+export function guardOf(reason: string): GuardKind {
+  if (/^test file:/.test(reason)) return 'assertFail';
+  if (/^reserve rule/.test(reason)) return 'commentOnly';
+  if (/is outside \+\/-\d+ of issue line/.test(reason)) return 'lineWindow';
+  if (/NOT_PRESENT but changed files/.test(reason)) return 'notPresentChanged';
+  return 'other';
+}
+
+export interface FollowUp {
+  readonly pr?: number;
+  readonly fixed: number;
+  readonly rounds: number;
+}
+
 export interface Incident {
   readonly ts: string;
   readonly text: string;
@@ -78,8 +104,12 @@ export interface NightStats {
   readonly stoppedEarly: boolean;
   /** Issues fixed in follow-up rounds after SonarQube reported new issues on a PR. */
   readonly fixedAfterFeedback: number;
-  /** refused + PRs needing you + crashes + timeouts + skipped issues. */
+  /** PRs needing you + crashes + timeouts. Guard refusals and queued issues are not problems. */
   readonly problems: number;
+  /** Refusals by the guard that declined them. */
+  readonly guards: Readonly<Record<GuardKind, number>>;
+  /** Plain stop reason, e.g. "stopped at the 150-PR safety cap at 01:21 IST". */
+  readonly stopText: string;
   readonly topRefusals: readonly ReasonCount[];
 }
 
@@ -87,6 +117,8 @@ export interface NightDetails {
   readonly rules: readonly RuleRow[];
   readonly prs: readonly PrInfo[];
   readonly refusals: readonly ReasonCount[];
+  /** SonarQube follow-up results that fixed something. */
+  readonly followUps: readonly FollowUp[];
   /** Resumes, crashes and refused resumes, with timestamps. */
   readonly omegaIncidents: readonly Incident[];
   readonly timeouts: readonly Incident[];
@@ -113,6 +145,18 @@ const errText = (v: unknown): string => (v === null || v === undefined ? 'unknow
 /** `2026-12-19T21:03:12.000Z` -> `2026-12-19 21:03 UTC`. */
 export const fmtMinute = (iso: string): string => `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
 const fmtSecond = (iso: string): string => `${iso.slice(0, 10)} ${iso.slice(11, 19)} UTC`;
+const fmtIst = (iso: string): string => `${new Date(Date.parse(iso) + 330 * 60_000).toISOString().slice(11, 16)} IST`;
+
+/** Plain-words stop reason from a `stopped` event's reason (and units started, for the PR cap). */
+function describeStop(reason: string, unitsStarted: number | undefined, ts: string): string {
+  const at = fmtIst(ts);
+  if (/stop[ -]file/i.test(reason)) return `stopped by the STOP file at ${at}`;
+  if (reason === 'max-prs') return `stopped at the ${unitsStarted === undefined ? '' : `${unitsStarted}-`}PR safety cap at ${at}`;
+  if (reason === 'max-cost') return `stopped at the cost cap at ${at}`;
+  if (reason === 'limit') return `stopped at the run limit at ${at}`;
+  if (reason === 'infra_error') return `stopped after an infrastructure error at ${at}`;
+  return `stopped (${reason}) at ${at}`;
+}
 
 export function fmtDuration(minutes: number): string {
   const h = Math.floor(minutes / 60);
@@ -188,6 +232,9 @@ export function computeReport(
   const stops: Incident[] = [];
   const notStarted = new Set<string>();
   let followUpFixed = 0;
+  const followUps: FollowUp[] = [];
+  let stopInfo: { reason: string; unitsStarted?: number; ts: string } | undefined;
+  let windowClosedAt: string | undefined;
   const timeline: Incident[] = [];
   let costUsd = 0;
   let costAttempts = 0;
@@ -256,7 +303,12 @@ export function computeReport(
         break;
       }
       case 'follow_up_result':
-        if (typeof d['fixed'] === 'number') followUpFixed += d['fixed'];
+        if (typeof d['fixed'] === 'number') {
+          followUpFixed += d['fixed'];
+          if (d['fixed'] > 0) {
+            followUps.push({ ...(typeof d['pr'] === 'number' ? { pr: d['pr'] } : {}), fixed: d['fixed'], rounds: typeof d['rounds'] === 'number' ? d['rounds'] : 0 });
+          }
+        }
         break;
       case 'omega_resume_refused':
         omega.push({ ts: e.ts, text: `Omega refused to resume, rebuilt a fresh graph: ${errText(d['reason'])}` });
@@ -272,12 +324,14 @@ export function computeReport(
       case 'stopped': {
         const reason = typeof e.detail === 'string' ? e.detail : (str(d['reason']) ?? 'unknown reason');
         const byFile = /stop[ -]file/i.test(reason);
+        stopInfo ??= { reason, ...(typeof d['unitsStarted'] === 'number' ? { unitsStarted: d['unitsStarted'] } : {}), ts: e.ts };
         stops.push({ ts: e.ts, text: byFile ? 'Stopped by STOP file' : `Stopped early: ${reason}` });
         timeline.push({ ts: e.ts, text: byFile ? 'Stopped by STOP file' : `Stopped (${reason})` });
         break;
       }
       case 'window_closed':
         windowClosed = true;
+        windowClosedAt ??= e.ts;
         timeline.push({ ts: e.ts, text: `Window closed${str(d['deadline']) === undefined ? '' : ` (deadline ${fmtMinute(str(d['deadline']) ?? '')})`}: no new units after this` });
         break;
       default:
@@ -320,6 +374,14 @@ export function computeReport(
   const ready = prs.filter((p) => p.status === 'verified').length;
   const needYou = prs.filter((p) => p.status === 'needs-you').length;
   const refusals = groupReasons(refusalReasons);
+  const guards: Record<GuardKind, number> = { assertFail: 0, commentOnly: 0, lineWindow: 0, notPresentChanged: 0, other: 0 };
+  for (const r of refusalReasons) guards[guardOf(r)]++;
+  const stopText =
+    stopInfo !== undefined
+      ? describeStop(stopInfo.reason, stopInfo.unitsStarted, stopInfo.ts)
+      : windowClosedAt !== undefined
+        ? `stopped when the run window closed at ${fmtIst(windowClosedAt)}`
+        : 'finished without hitting a stop condition';
   const cost = Number(costUsd.toFixed(2));
   timeline.unshift({ ts: startedAt, text: 'First logged event' });
   timeline.push({ ts: endedAt, text: 'Last logged event' });
@@ -347,13 +409,16 @@ export function computeReport(
     timeouts: timeouts.length,
     stoppedEarly: stops.length > 0,
     fixedAfterFeedback: followUpFixed,
-    problems: total.refused + needYou + crashes + timeouts.length + total.skipped,
+    problems: needYou + crashes + timeouts.length,
+    guards,
+    stopText,
     topRefusals: refusals.slice(0, 5),
   };
   const details: NightDetails = {
     rules: [...rows.values()].sort((a, b) => (a.rule < b.rule ? -1 : a.rule > b.rule ? 1 : a.phase < b.phase ? -1 : a.phase > b.phase ? 1 : 0)),
     prs,
     refusals,
+    followUps,
     omegaIncidents: omega,
     timeouts: collapse(timeouts),
     stops: collapse(stops),
@@ -441,7 +506,8 @@ export function buildIntroPrompt(stats: NightStats): string {
     'Rules:',
     '- Plain text, one paragraph: no markdown, no headings, no lists, no quotation marks around it.',
     '- Use ONLY numbers that appear in the JSON, written as digits exactly as they appear there (for example "$12.34" or "6 h 12 min"). Do not add, subtract, round, convert or estimate any number, and never spell a number out as a word.',
-    '- Be honest: if anything was refused, crashed, timed out or needs the reader, say so. Do not say the night was clean, smooth or problem-free unless "problems" is 0.',
+    '- Lead with what was achieved. Guard refusals (declined by safety guards) and issues queued for the next night are normal and are never problems; do not call them that. Name the stop reason plainly.',
+    '- Be honest: if anything crashed, timed out or needs the reader, say so. Do not say the night was clean, smooth or problem-free unless "problems" is 0.',
     '- Never mention JSON field names (such as prsNeedYou or omegaCrashes); say it in plain words.',
     '- Do not run commands, read files or use any tool; answer with the paragraph only.',
     'Stats JSON:',
@@ -451,11 +517,11 @@ export function buildIntroPrompt(stats: NightStats): string {
 
 /** Fallback intro: a fixed template over the same numbers. */
 export function plainIntro(s: NightStats): string {
-  const problems = s.problems === 0 ? 'Nothing went wrong.' : 'Not everything went smoothly, so please read "What went wrong" below.';
+  const problems = s.problems === 0 ? 'Nothing needs attention beyond the PRs.' : 'Some things need attention, so please read "Needs attention" below.';
   return [
-    `Good morning! Night Janitor ran unattended for ${s.unattended} (${s.startedAt} to ${s.endedAt}).`,
-    `It fixed ${s.fixed} issue(s), refused ${s.refused} and found ${s.alreadyResolved} already resolved; ${s.skipped} are still pending.`,
-    `${s.prsReady} PR(s) are ready for review and ${s.prsNeedYou} need you; the Fixer spent ${s.costText}.`,
+    `Good morning! Night Janitor fixed ${s.fixed} issue(s) in ${s.unattended} unattended (${s.startedAt} to ${s.endedAt}) and ${s.stopText}.`,
+    `${s.prsReady} PR(s) are ready for review and ${s.prsNeedYou} need you; the safety guards declined ${s.refused}, ${s.alreadyResolved} were already resolved and ${s.skipped} are queued for the next night.`,
+    `The Fixer spent ${s.costText}.`,
     problems,
   ].join(' ');
 }
@@ -465,8 +531,13 @@ export function plainIntro(s: NightStats): string {
 const list = (items: readonly string[], none: string): readonly string[] => (items.length === 0 ? [none] : items);
 const prLine = (p: PrInfo): string => `- ${p.pr === undefined ? 'no PR number recorded' : `[#${p.pr}](${p.url ?? ''})`} \`${p.file}\`${p.reason === undefined ? '' : ` - ${p.reason}`}`;
 
-export function renderReport(report: NightReport, intro: string): string {
+export function renderReport(report: NightReport, intro: string, introCostNote?: string): string {
   const { stats: s, details: d } = report;
+  const guardRows = (Object.keys(GUARD_LABELS) as GuardKind[]).filter((k) => s.guards[k] > 0).map((k) => `- ${GUARD_LABELS[k]}: ${s.guards[k]}`);
+  const guardCatches = (Object.keys(GUARD_LABELS) as GuardKind[]).filter((k) => k !== 'other' && s.guards[k] > 0).map((k) => `- Guard catch: ${GUARD_LABELS[k]} stopped ${s.guards[k]} unwanted change(s).`);
+  const followUpRows = d.followUps.map((f) => `- SonarQube follow-up: ${f.pr === undefined ? 'a PR' : `PR #${f.pr}`} got ${f.fixed} extra fix(es) over ${f.rounds} round(s).`);
+  const highlights = [...followUpRows, ...guardCatches];
+  const headline = `**Fixed ${s.fixed} issue(s)** in ${s.prsReady + s.prsNeedYou} PR(s) (${s.prsReady} ready for review)${s.fixedAfterFeedback > 0 ? `, ${s.fixedAfterFeedback} of them after SonarQube feedback` : ''}. ${s.refused} declined by safety guards, ${s.skipped} queued for the next night. The run ${s.stopText}.`;
   const ready = d.prs.filter((p) => p.status === 'verified');
   const needYou = d.prs.filter((p) => p.status === 'needs-you');
   const row = (label: string, value: string | number): string => `| ${label} | ${value} |`;
@@ -474,6 +545,14 @@ export function renderReport(report: NightReport, intro: string): string {
     `# ${issueTitle(s.night)}`,
     '',
     intro,
+    '',
+    '## Headline',
+    '',
+    headline,
+    '',
+    '## Highlights',
+    '',
+    ...list(highlights, 'None tonight.'),
     '',
     '## Headline numbers',
     '',
@@ -483,9 +562,10 @@ export function renderReport(report: NightReport, intro: string): string {
     row('First / last logged event', `${s.startedAt} / ${s.endedAt}`),
     row('Unattended duration', s.unattended),
     row('Issues fixed', s.fixed),
-    row('Issues refused', s.refused),
+    row('Declined by safety guards', s.refused),
     row('Already resolved', s.alreadyResolved),
-    row('Skipped (still pending in the queue)', s.skipped),
+    row('Queued for next night', s.skipped),
+    row('Stop reason', s.stopText),
     row('Fixed after SonarQube feedback', s.fixedAfterFeedback),
     row('Fixed by phase (main / test / reserve)', `${s.byPhase.main.fixed} / ${s.byPhase.test.fixed} / ${s.byPhase.reserve.fixed}`),
     row('PRs ready for review', s.prsReady),
@@ -502,15 +582,12 @@ export function renderReport(report: NightReport, intro: string): string {
     `### Ready for review (${ready.length})`,
     ...list(ready.map(prLine), 'None.'),
     '',
-    '## What went wrong',
+    '## Needs attention',
     '',
-    s.problems === 0 ? 'Nothing: no refusals, no needs-you units, no crashes, no timeouts and no skipped issues were logged.' : 'Everything below comes from the logs; nothing is left out.',
+    s.problems === 0 ? 'Nothing: no needs-you units, no crashes and no timeouts were logged.' : 'Everything below comes from the logs; nothing is left out.',
     '',
     `### Needs-you units (${needYou.length})`,
     ...list(needYou.map(prLine), 'None.'),
-    '',
-    `### Refusals (${s.refused})`,
-    ...list(d.refusals.map((r) => `- ${r.count} x ${r.reason}`), 'None.'),
     '',
     `### Crashes and resumes (${d.omegaIncidents.length})`,
     ...list(d.omegaIncidents.map((i) => `- ${fmtSecond(i.ts)}: ${i.text}`), 'None.'),
@@ -518,17 +595,24 @@ export function renderReport(report: NightReport, intro: string): string {
     `### Timeouts (${d.timeouts.length})`,
     ...list(d.timeouts.map((i) => `- ${fmtSecond(i.ts)}: ${i.text}`), 'None.'),
     '',
-    `### Stopped early or skipped (${d.stops.length + d.skippedUnits.length})`,
+    `### Stopped early or not started (${d.stops.length + d.skippedUnits.length})`,
     ...list([...d.stops.map((i, n) => `- ${i.text} at ${fmtSecond(i.ts)}${n === 0 && d.unitsNotStarted > 0 ? `, ${d.unitsNotStarted} units not started` : ''}`), ...d.skippedUnits.map((u) => `- unit \`${u.file}\` not worked on: ${u.reason}`)], 'None.'),
+    '',
+    `## Declined by safety guards (${s.refused})`,
+    '',
+    ...list(guardRows, 'None.'),
+    '',
+    '### Reasons',
+    ...list(d.refusals.map((r) => `- ${r.count} x ${r.reason}`), 'None.'),
     '',
     '## Per-rule table',
     '',
-    '| Rule | Phase | Fixed | Refused | Already resolved | Skipped |',
+    '| Rule | Phase | Fixed | Declined | Already resolved | Queued for next night |',
     '|---|---|---:|---:|---:|---:|',
     ...d.rules.map((r) => `| ${r.rule} | ${r.phase} | ${r.fixed} | ${r.refused} | ${r.alreadyResolved} | ${r.skipped} |`),
     `| **Total** | | ${s.fixed} | ${s.refused} | ${s.alreadyResolved} | ${s.skipped} |`,
     '',
-    '_Skipped = issues still pending in `queue.json` when this report was generated._',
+    '_Queued for next night = issues still pending in `queue.json` when this report was generated._',
     '',
     '## Timeline',
     '',
@@ -540,6 +624,7 @@ export function renderReport(report: NightReport, intro: string): string {
     s.attemptsWithUnknownCost === 0
       ? '- Every attempt reported a cost.'
       : `- ${s.attemptsWithUnknownCost} attempt(s) printed no readable cost; they are not in the total above, so the real spend may be higher.`,
+    ...(introCostNote === undefined ? [] : [`- Report intro: ${introCostNote}.`]),
     ...(d.counterUsd === undefined ? [] : [`- Cost counter in \`fixer.json\` (what the cost cap sees; includes rehearsals and the report intro): $${d.counterUsd.toFixed(2)}.`]),
     '',
   ];
@@ -568,6 +653,8 @@ export interface ReporterResult {
   readonly introSource: 'tirion' | 'template';
   readonly introRejected?: string;
   readonly introCostUsd: number;
+  /** Present only when an intro was attempted: false when Tirion's summary had no $ amount. */
+  readonly introCostReported?: boolean;
   readonly issue?: PublishedIssue;
   readonly issueError?: string;
 }
@@ -577,10 +664,11 @@ function emit(deps: ReporterDeps, event: string, detail: unknown): void {
 }
 
 /** Asks Tirion for the intro (manual access first, workspace if that fails), logging each call and its cost. */
-async function tirionIntro(deps: ReporterDeps, night: string, stats: NightStats): Promise<{ text?: string; rejected?: string; costUsd: number }> {
+async function tirionIntro(deps: ReporterDeps, night: string, stats: NightStats): Promise<{ text?: string; rejected?: string; costUsd: number; costReported?: boolean }> {
   if (deps.intro === undefined) return { costUsd: 0 };
   const prompt = buildIntroPrompt(stats);
   let costUsd = 0;
+  let costReported = false;
   let last: TirionResult | undefined;
   for (const access of ['manual', 'workspace'] as const) {
     try {
@@ -588,23 +676,24 @@ async function tirionIntro(deps: ReporterDeps, night: string, stats: NightStats)
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       emit(deps, 'intro_failed', { access, error });
-      return { rejected: `Tirion call failed: ${error}`, costUsd };
+      return { rejected: `Tirion call failed: ${error}`, costUsd, costReported };
     }
     const cost = parseSummaryCost(last.stdout) ?? parseSummaryCost(last.stderr);
     if (cost === undefined) emit(deps, 'cost_unparsed', 'no $ amount on the final line; counted as 0');
     else {
       costUsd += cost;
+      costReported = true;
       addCostToState(deps.config.stateDir, night, cost);
     }
     emit(deps, 'tirion', { access, model: deps.config.tirionModel, durationMs: last.durationMs, exitCode: last.exitCode, timedOut: last.timedOut, costUsd: cost ?? 0 });
     if (last.exitCode === 0 || last.timedOut) break;
   }
   if (last === undefined || last.timedOut || last.exitCode !== 0) {
-    return { rejected: last?.timedOut === true ? 'Tirion timed out' : `Tirion exited with ${last?.exitCode ?? '?'}`, costUsd };
+    return { rejected: last?.timedOut === true ? 'Tirion timed out' : `Tirion exited with ${last?.exitCode ?? '?'}`, costUsd, costReported };
   }
   const check = validateIntro(last.stdout, stats);
-  if (!check.ok) return { rejected: check.reason, costUsd };
-  return { text: check.text, costUsd };
+  if (!check.ok) return { rejected: check.reason, costUsd, costReported };
+  return { text: check.text, costUsd, costReported };
 }
 
 /** Builds, writes and (optionally) publishes the morning report for one night. Never throws for a gh or Tirion failure. */
@@ -615,7 +704,8 @@ export async function runReporter(deps: ReporterDeps, night: string, label: stri
   const report = computeReport(readNightEvents(config.runsDir, night, label), loadQueue(config.stateDir), readFixerStateFor(config.stateDir, night), night);
   const intro = await tirionIntro(deps, night, report.stats);
   if (intro.rejected !== undefined) emit(deps, 'intro_rejected', { reason: intro.rejected, usedTemplate: true });
-  const markdown = renderReport(report, intro.text ?? plainIntro(report.stats));
+  const introCostNote = intro.costReported === undefined ? undefined : intro.costReported ? `$${intro.costUsd.toFixed(2)}` : 'intro cost not reported';
+  const markdown = renderReport(report, intro.text ?? plainIntro(report.stats), introCostNote);
   const path = reportPath(config.runsDir, night, label);
   writeReport(path, markdown);
   emit(deps, 'report_written', { night, path, introSource: intro.text === undefined ? 'template' : 'tirion' });
@@ -638,6 +728,7 @@ export async function runReporter(deps: ReporterDeps, night: string, label: stri
     introSource: intro.text === undefined ? 'template' : 'tirion',
     ...(intro.rejected === undefined ? {} : { introRejected: intro.rejected }),
     introCostUsd: Number(intro.costUsd.toFixed(4)),
+    ...(intro.costReported === undefined ? {} : { introCostReported: intro.costReported }),
     ...(issue === undefined ? {} : { issue }),
     ...(issueError === undefined ? {} : { issueError }),
   };
@@ -647,9 +738,9 @@ export function formatConsole(r: ReporterResult): string {
   const s = r.report.stats;
   const out = [
     `morning report ${r.night}: unattended ${s.unattended} (${s.startedAt} to ${s.endedAt})`,
-    `  fixed ${s.fixed}, refused ${s.refused}, already-resolved ${s.alreadyResolved}, skipped ${s.skipped}`,
+    `  fixed ${s.fixed}, declined by guards ${s.refused}, already-resolved ${s.alreadyResolved}, queued for next night ${s.skipped}; ${s.stopText}`,
     `  PRs: ${s.prsReady} ready, ${s.prsNeedYou} need you; omega resumes ${s.omegaResumes}, crashes ${s.omegaCrashes}; window closed: ${s.windowClosed ? 'yes' : 'no'}`,
-    `  fixer cost ${s.costText}${r.introCostUsd > 0 ? `; intro cost $${r.introCostUsd.toFixed(2)}` : ''}`,
+    `  fixer cost ${s.costText}${r.introCostReported === false ? '; intro cost not reported' : r.introCostUsd > 0 ? `; intro cost $${r.introCostUsd.toFixed(2)}` : ''}`,
     `  intro: ${r.introSource}${r.introRejected === undefined ? '' : ` (dropped: ${r.introRejected})`}`,
     `  written to ${r.path}`,
   ];

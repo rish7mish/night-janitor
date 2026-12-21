@@ -101,7 +101,7 @@ describe('computeReport', () => {
       omegaCrashes: 1,
       windowClosed: true,
       timeouts: 2,
-      problems: 8,
+      problems: 4,
     });
     expect(s.byPhase.main).toEqual({ fixed: 1, refused: 2, alreadyResolved: 1, skipped: 0 });
     expect(s.byPhase.test).toEqual({ fixed: 0, refused: 1, alreadyResolved: 0, skipped: 1 });
@@ -161,7 +161,7 @@ describe('computeReport', () => {
   it('an empty night yields zeros, not NaN', () => {
     const r = computeReport([], [], undefined, NIGHT);
     expect(r.stats).toMatchObject({ fixed: 0, refused: 0, unattendedMinutes: 0, costUsd: 0, problems: 0 });
-    expect(renderReport(r, 'x')).toContain('Nothing: no refusals');
+    expect(renderReport(r, 'x')).toContain('Nothing: no needs-you units');
   });
 });
 
@@ -228,7 +228,7 @@ describe('renderReport', () => {
   const md = renderReport(report(), 'INTRO TEXT');
 
   it('has the sections in the requested order', () => {
-    const order = ['INTRO TEXT', '## Headline numbers', '## Needs you', '## What went wrong', '## Per-rule table', '## Timeline', '## Cost'].map((h) => md.indexOf(h));
+    const order = ['INTRO TEXT', '## Headline\n', '## Highlights', '## Headline numbers', '## Needs you', '## Needs attention', '## Declined by safety guards', '## Per-rule table', '## Timeline', '## Cost'].map((h) => md.indexOf(h));
     expect(order.every((i) => i >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(md.startsWith('# Night Janitor morning report - 2026-12-19')).toBe(true);
@@ -244,7 +244,50 @@ describe('renderReport', () => {
     expect(md).toContain('Window closed (deadline 2026-12-20 04:30 UTC)');
     expect(md).toContain('Phase start: test');
     expect(md).toContain('1 attempt(s) printed no readable cost');
-    expect(md).not.toContain('Nothing: no refusals');
+    expect(md).not.toContain('Nothing: no needs-you units');
+  });
+
+  it('uses the new wording and never calls guard refusals or queued issues problems', () => {
+    expect(md).toContain('## Declined by safety guards (3)');
+    expect(md).toContain('| Declined by safety guards | 3 |');
+    expect(md).toContain('| Queued for next night | 1 |');
+    expect(md).not.toContain('Issues refused');
+    expect(md).not.toContain('Skipped');
+    expect(md).toContain('- line window (change too far from the issue line): 2');
+    expect(md).toContain('- other checks (test count, other file touched, size limit): 1');
+    expect(md).toContain('**Fixed 1 issue(s)**');
+    expect(md).toContain('3 declined by safety guards, 1 queued for the next night');
+  });
+
+  it('breaks refusals down by guard and lists guard catches and follow-ups in Highlights', () => {
+    const events = [
+      ev('2026-12-19T22:00:00.000Z', 'issue_start', { rule: 'java:S5778', file: T, line: 5 }, { key: 'a' }),
+      ev('2026-12-19T22:00:01.000Z', 'issue_outcome', { outcome: 'refused', reason: 'test file: removed line 5 contains "assert"' }, { key: 'a' }),
+      ev('2026-12-19T22:00:02.000Z', 'issue_start', { rule: 'java:S108', file: A, line: 5 }, { key: 'b' }),
+      ev('2026-12-19T22:00:03.000Z', 'issue_outcome', { outcome: 'refused', reason: 'reserve rule java:S108: only added comment lines are allowed, but a line was removed or changed (line 5)' }, { key: 'b' }),
+      ev('2026-12-19T22:00:04.000Z', 'issue_start', { rule: 'java:S1905', file: A, line: 5 }, { key: 'c' }),
+      ev('2026-12-19T22:00:05.000Z', 'issue_outcome', { outcome: 'refused', reason: 'tirion said NOT_PRESENT but changed files' }, { key: 'c' }),
+      ev('2026-12-19T22:00:06.000Z', 'follow_up_result', { pr: 7, outcome: 'clean', rounds: 2, fixed: 3 }, ver),
+    ];
+    const r = computeReport(events, [], undefined, NIGHT);
+    expect(r.stats.guards).toEqual({ assertFail: 1, commentOnly: 1, lineWindow: 0, notPresentChanged: 1, other: 0 });
+    const out = renderReport(r, 'x');
+    expect(out).toContain('- SonarQube follow-up: PR #7 got 3 extra fix(es) over 2 round(s).');
+    expect(out).toContain('- Guard catch: assert/fail guard on test files stopped 1 unwanted change(s).');
+    expect(out).toContain('- Guard catch: comment-only guard for the reserve phase stopped 1 unwanted change(s).');
+    expect(out).toContain('- Guard catch: Tirion said NOT_PRESENT but changed files stopped 1 unwanted change(s).');
+  });
+
+  it('names the stop reason plainly and does not count refusals or queued issues as problems', () => {
+    const events = [
+      ev('2026-12-19T19:51:00.000Z', 'issue_start', { rule: 'r', file: A, line: 1 }, { key: 'a' }),
+      ev('2026-12-19T19:52:00.000Z', 'issue_outcome', { outcome: 'refused', reason: 'line 9 is outside +/-6 of issue line 1' }, { key: 'a' }),
+      ev('2026-12-19T19:51:30.000Z', 'stopped', { reason: 'max-prs', unitsStarted: 150 }),
+    ];
+    const r = computeReport(events, [qEntry('q', A, 'r', 'pending')], undefined, NIGHT);
+    expect(r.stats.problems).toBe(0);
+    expect(r.stats.stopText).toBe('stopped at the 150-PR safety cap at 01:21 IST');
+    expect(renderReport(r, 'x')).toContain('The run stopped at the 150-PR safety cap at 01:21 IST.');
   });
 
   it('per-rule table has a total row', () => {
@@ -402,6 +445,14 @@ function reporterSetup(intro?: ReporterDeps['intro'], withIssues = true) {
 }
 
 describe('runReporter: the Tirion intro', () => {
+  it('says "intro cost not reported" when the summary has no $ amount, and not in the headline', async () => {
+    const s = reporterSetup(async () => tirionResult(`${GOOD_INTRO}\ntirion: completed in 3.1s`));
+    const r = await runReporter(s.deps, NIGHT);
+    expect(r.introCostReported).toBe(false);
+    expect(r.markdown).toContain('- Report intro: intro cost not reported.');
+    expect(r.markdown.split('## Headline numbers')[0]).not.toMatch(/cost/i);
+  });
+
   it('uses a valid intro, writes the markdown, logs and counts the Tirion cost', async () => {
     const accesses: string[] = [];
     const s = reporterSetup(async (_p, access) => (accesses.push(access), tirionResult(`${GOOD_INTRO}\ntirion: completed in 3.1s $0.02`)));
