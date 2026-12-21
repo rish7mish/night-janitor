@@ -96,6 +96,35 @@ describe('units workflow on real Omega', () => {
     expect(existsSync(s.ckpt)).toBe(false);
   });
 
+  it('a resume after a completed fix step does not call the fixer again, and warns about no journal never', async () => {
+    const warnings: string[] = [];
+    const onWarn = (w: Error & { code?: string }): void => void warnings.push(w.code ?? w.name);
+    process.on('warning', onWarn);
+    const s = setup();
+    let crash = true;
+    const deps: UnitsDeps = {
+      ...s.deps,
+      async verifyUnit(file) {
+        s.calls.push(`verify:${file}`);
+        if (file === A && crash) {
+          crash = false;
+          throw new Error('simulated crash after fix');
+        }
+        return { status: 'verified' };
+      },
+    };
+    expect(await runUnits(deps)).not.toBe('succeeded');
+    expect(existsSync(join(s.config.stateDir, 'tool-journal.jsonl'))).toBe(true);
+    s.calls.length = 0;
+    expect(await runUnits(deps)).toBe('succeeded');
+    process.off('warning', onWarn);
+    expect(s.calls).not.toContain(`fix:${A}`);
+    expect(s.calls).toEqual([`verify:${A}`, `fix:${B}`, `verify:${B}`]);
+    expect(existsSync(join(s.config.stateDir, 'tool-journal.jsonl'))).toBe(false);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(warnings).not.toContain('OMEGA_WORKFLOW_TOOL_JOURNAL_ABSENT');
+  });
+
   it('falls back to a fresh graph of unsettled units when Omega refuses to resume', async () => {
     const s = setup(B);
     await runUnits(s.deps);

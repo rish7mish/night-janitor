@@ -13,13 +13,14 @@
  * Omega re-runs the interrupted step on resume, so every step is idempotent: the Scout merges by issue
  * key, the Fixer resets its worktree to the last recorded commit, the Verifier reuses pushes and PRs.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentWorkflowCheckpoint, AgentWorkflowStreamEvent } from '@future-agi/omega-core';
 import {
   AgentWorkflowRunner,
   OmegaRuntime,
   ProviderRegistry,
+  FileOmegaDurableTaskJournalStore,
   ToolRegistry,
   defineWorkflow,
   inputStep,
@@ -89,7 +90,8 @@ function fileArg(input: unknown): string {
 }
 
 function unitTool(name: string, description: string, run: (file: string) => Promise<StepOutput>) {
-  return tool({ name, description, inputSchema: { file: 'string' }, execute: async (input) => run(fileArg(input)) });
+  // Idempotent: a step that crashed half-way (journal record "started") may run again on resume; a completed one is replayed.
+  return tool({ name, description, inputSchema: { file: 'string' }, annotations: { idempotent: true }, execute: async (input) => run(fileArg(input)) });
 }
 
 export function buildScoutWorkflow() {
@@ -115,6 +117,22 @@ export function buildUnitsWorkflow(plan: Plan, phase: Phase = 'main') {
 
 const ckptFile = (config: Config, phase: Phase): string =>
   join(config.stateDir, phase === 'main' ? 'checkpoint.json' : `checkpoint-${phase}.json`);
+
+const journalBase = (phase: Phase): string => (phase === 'main' ? 'tool-journal' : `tool-journal-${phase}`);
+
+/** Durable per-phase tool journal: a resumed run replays completed tool steps instead of running them again. */
+function phaseJournal(config: Config, phase: Phase) {
+  return { store: new FileOmegaDurableTaskJournalStore(join(config.stateDir, `${journalBase(phase)}.jsonl`)), runId: `night-janitor-${phase}` };
+}
+
+/** Removes a phase's journal file and any sidecar (lock) files. */
+function clearJournal(config: Config, phase: Phase): void {
+  if (!existsSync(config.stateDir)) return;
+  const base = journalBase(phase);
+  for (const f of readdirSync(config.stateDir)) {
+    if (f === `${base}.jsonl` || f.startsWith(`${base}.jsonl.`)) rmSync(join(config.stateDir, f), { recursive: true, force: true });
+  }
+}
 
 const nowOf = (deps: UnitsDeps): Date => (deps.now ?? (() => new Date()))();
 
@@ -202,7 +220,7 @@ function unitsRunner(deps: UnitsDeps, phase: Phase, units: number): Runner {
   tools.register(unitTool('fix_unit', 'Fix one file unit: Tirion fixes, mvn verifies, commits locally', fix));
   tools.register(unitTool('verify_unit', 'Push the unit branch, open a draft PR, wait for SonarQube', verify));
   const runtime = new OmegaRuntime({ tools, providers: new ProviderRegistry() });
-  return new AgentWorkflowRunner({ runtime, agents: [], maxSupersteps: maxSuperstepsFor(units), onEvent: eventHandler(deps, true, phase) });
+  return new AgentWorkflowRunner({ runtime, agents: [], maxSupersteps: maxSuperstepsFor(units), journal: phaseJournal(deps.config, phase), onEvent: eventHandler(deps, true, phase) });
 }
 
 async function freshRun(deps: UnitsDeps, runner: Runner, plan: Plan, phase: Phase): Promise<RunStatus> {
@@ -226,6 +244,7 @@ async function resumeRun(deps: UnitsDeps, runner: Runner, plan: Plan, phase: Pha
     const reason = err instanceof Error ? err.message : String(err);
     deps.runLog.log({ step: 'night', agent: 'workflow', event: 'omega_resume_refused', detail: { phase, reason } });
     rmSync(path, { force: true });
+    clearJournal(deps.config, phase); // the fresh graph has a new lineage; old records can never match
     const state = loadFixerState(deps.config.stateDir, nightKey(nowOf(deps)));
     const remaining = remainingPlan(plan, state.units);
     savePlan(deps.config.stateDir, remaining, phase);
@@ -244,11 +263,15 @@ export async function runUnits(deps: UnitsDeps, phase: Phase = 'main', runner: R
   if (plan === undefined || plan.units.length === 0) {
     deps.runLog.log({ step: 'night', agent: 'workflow', event: 'no_units', detail: { phase } });
     rmSync(path, { force: true });
+    clearJournal(deps.config, phase);
     return 'succeeded';
   }
   const result = existsSync(path) ? await resumeRun(deps, runner, plan, phase) : await freshRun(deps, runner, plan, phase);
   deps.runLog.log({ step: 'night', agent: 'workflow', event: 'omega_finished', detail: { phase, status: result.status } });
-  if (result.status === 'succeeded') rmSync(path, { force: true });
+  if (result.status === 'succeeded') {
+    rmSync(path, { force: true });
+    clearJournal(deps.config, phase);
+  }
   return result.status;
 }
 
@@ -281,7 +304,7 @@ async function runScoutWorkflow(deps: NightDeps, phase: Phase): Promise<void> {
   const tools = new ToolRegistry();
   tools.register(tool({ name: 'scout', description: 'Scout and plan', inputSchema: { project: 'string' }, execute: async () => scoutWithRetry(deps, phase) }));
   const runtime = new OmegaRuntime({ tools, providers: new ProviderRegistry() });
-  const runner = new AgentWorkflowRunner({ runtime, agents: [], onEvent: eventHandler(deps, false, phase) });
+  const runner = new AgentWorkflowRunner({ runtime, agents: [], journal: false, onEvent: eventHandler(deps, false, phase) });
   const result = await runner.run(buildScoutWorkflow(), { input: { job: 'scout', phase } });
   if (result.status !== 'succeeded') throw new Error(`scout workflow ${result.status}`);
 }

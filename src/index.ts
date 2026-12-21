@@ -97,7 +97,7 @@ async function main(): Promise<void> {
     process.exitCode = exitCodeForStatus(status);
   } else if (command === 'reset-state') {
     const r = resetState(config.stateDir);
-    console.log(`reset-state: ${r.requeued} queue entries back to pending, ${r.unitsCleared} unit verdicts cleared, plan and checkpoint files removed`);
+    console.log(`reset-state: ${r.requeued} queue entries back to pending, ${r.unitsCleared} unit verdicts cleared, plan, checkpoint and tool-journal files removed`);
   } else if (command === 'report') {
     const args = parseReportArgs(process.argv.slice(3));
     const deps = createReporterDeps(config, runLog, { intro: !args.noIntro, issue: !args.noIssue });

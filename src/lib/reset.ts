@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadQueue, saveQueue } from '../agents/scout.js';
 import type { QueueEntry } from '../agents/scout.js';
@@ -47,5 +47,10 @@ export function resetState(stateDir: string): ResetResult {
     saveFixerState(stateDir, state);
   }
   for (const f of FILES) rmSync(join(stateDir, f), { force: true });
+  if (existsSync(stateDir)) {
+    for (const f of readdirSync(stateDir)) {
+      if (f.startsWith('tool-journal')) rmSync(join(stateDir, f), { recursive: true, force: true });
+    }
+  }
   return { requeued, unitsCleared };
 }

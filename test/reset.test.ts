@@ -24,7 +24,7 @@ describe('resetState', () => {
       },
     };
     saveFixerState(dir, state);
-    for (const f of ['plan.json', 'plan-test.json', 'checkpoint.json', 'checkpoint-test.json']) writeFileSync(join(dir, f), '{}');
+    for (const f of ['plan.json', 'plan-test.json', 'checkpoint.json', 'checkpoint-test.json', 'tool-journal.jsonl', 'tool-journal-test.jsonl', 'tool-journal.jsonl.lock']) writeFileSync(join(dir, f), '{}');
 
     expect(resetState(dir)).toEqual({ requeued: 2, unitsCleared: 1 });
     const queue = loadQueue(dir);
@@ -37,6 +37,6 @@ describe('resetState', () => {
     expect(saved.windowEnd).toBeUndefined();
     expect(saved.infraStreak).toBeUndefined();
     expect(saved.costUsd).toBe(2);
-    for (const f of ['plan.json', 'plan-test.json', 'checkpoint.json', 'checkpoint-test.json']) expect(existsSync(join(dir, f))).toBe(false);
+    for (const f of ['plan.json', 'plan-test.json', 'checkpoint.json', 'checkpoint-test.json', 'tool-journal.jsonl', 'tool-journal-test.jsonl', 'tool-journal.jsonl.lock']) expect(existsSync(join(dir, f))).toBe(false);
   });
 });
