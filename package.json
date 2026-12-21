@@ -15,6 +15,7 @@
     "night": "tsx src/index.ts night",
     "night:supervised": "tsx src/supervise.ts",
     "report": "tsx src/index.ts report",
+    "watch": "tsx src/watch.ts",
     "reset-state": "tsx src/index.ts reset-state",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
