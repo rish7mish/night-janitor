@@ -40,6 +40,7 @@ export function resetState(stateDir: string): ResetResult {
       delete u.status;
       delete u.reason;
       delete u.lastVerdict;
+      delete u.followUp;
     }
     state.startedUnits = state.startedUnits.filter((f) => kept.has(f));
     delete state.windowEnd;

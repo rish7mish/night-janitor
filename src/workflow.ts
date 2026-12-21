@@ -15,7 +15,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { AgentWorkflowCheckpoint, AgentWorkflowStreamEvent } from '@future-agi/omega-core';
+import type { AgentWorkflowCheckpoint, AgentWorkflowEdge, AgentWorkflowStreamEvent, JsonObject } from '@future-agi/omega-core';
 import {
   AgentWorkflowRunner,
   OmegaRuntime,
@@ -27,9 +27,11 @@ import {
   outputStep,
   tool,
   toolStep,
+  workflowEdge,
 } from '@future-agi/omega-core';
 import type { Config } from './config.js';
 import { stopReason } from './agents/fixer.js';
+import { MAX_FOLLOW_UP_ROUNDS } from './agents/verifier.js';
 import { loadFixerState, nightKey, saveFixerState } from './lib/fixerstate.js';
 import type { RunLog } from './lib/runlog.js';
 import { nextClockAfter } from './lib/window.js';
@@ -63,9 +65,12 @@ export interface NightDeps extends UnitsDeps {
   preflight?(): Promise<void>;
 }
 
-/** Omega fails a run past `maxSupersteps`; a graph needs input + 2 steps per unit + output, plus a margin for resumes. */
+/**
+ * Omega fails a run past `maxSupersteps`; a graph needs input + 2 steps per unit + output, plus a margin for resumes,
+ * plus 2 more steps (fix, verify) for each follow-up round a unit may take.
+ */
 export function maxSuperstepsFor(units: number): number {
-  return 2 * units + 20;
+  return (2 + 2 * MAX_FOLLOW_UP_ROUNDS) * units + 20;
 }
 
 interface RunStatus {
@@ -89,9 +94,16 @@ function fileArg(input: unknown): string {
   return file;
 }
 
-function unitTool(name: string, description: string, run: (file: string) => Promise<StepOutput>) {
+function unitTool(name: string, description: string, run: (file: string) => Promise<JsonObject>, returnsCommand = false) {
   // Idempotent: a step that crashed half-way (journal record "started") may run again on resume; a completed one is replayed.
-  return tool({ name, description, inputSchema: { file: 'string' }, annotations: { idempotent: true }, execute: async (input) => run(fileArg(input)) });
+  return tool({
+    name,
+    description,
+    inputSchema: { file: 'string' },
+    annotations: { idempotent: true },
+    ...(returnsCommand ? { returnsCommand: true as const } : {}),
+    execute: async (input) => run(fileArg(input)),
+  });
 }
 
 export function buildScoutWorkflow() {
@@ -102,17 +114,28 @@ export function buildScoutWorkflow() {
   }).workflow;
 }
 
-/** One fix step and one verify step per unit, in plan order. */
+/**
+ * One fix step and one verify step per unit, in plan order. Each verify step has a bounded loop edge back to its own fix
+ * step: the verify tool returns a command (`goto: fix_<slug>`) when SonarQube reports new fixable issues, and the loop
+ * allows the first pass plus MAX_FOLLOW_UP_ROUNDS more. Without a command the loop ends and the next unit follows.
+ */
 export function buildUnitsWorkflow(plan: Plan, phase: Phase = 'main') {
   const steps: Step[] = [inputStep()];
-  for (const u of plan.units) {
-    steps.push(toolStep(`fix_${u.slug}`, 'fix_unit', { arguments: { file: u.file } }));
-    steps.push(toolStep(`verify_${u.slug}`, 'verify_unit', { arguments: { file: u.file } }));
-  }
-  const lastId = plan.units.length === 0 ? 'input' : `verify_${plan.units[plan.units.length - 1]?.slug ?? ''}`;
-  steps.push(outputStep('final', { inputFrom: `nodes.${lastId}.content` }));
+  const edges: AgentWorkflowEdge[] = [];
+  let previous = 'input';
+  plan.units.forEach((u, i) => {
+    const fix = `fix_${u.slug}`;
+    const verify = `verify_${u.slug}`;
+    steps.push(toolStep(fix, 'fix_unit', { arguments: { file: u.file } }));
+    steps.push(toolStep(verify, 'verify_unit', { arguments: { file: u.file } }));
+    edges.push(workflowEdge(previous, fix, { id: `in${i}` }), workflowEdge(fix, verify, { id: `fv${i}` }));
+    edges.push({ ...workflowEdge(verify, fix, { id: `loop${i}` }), loop: { until: { path: 'output.followUp', exists: false }, maxPasses: MAX_FOLLOW_UP_ROUNDS + 1 } });
+    previous = verify;
+  });
+  steps.push(outputStep('final', { inputFrom: `nodes.${previous}.content` }));
+  edges.push(workflowEdge(previous, 'final', { id: 'out' }));
   const id = phase === 'main' ? 'night-janitor-units' : `night-janitor-units-${phase}`;
-  return defineWorkflow({ id, name: `Night Janitor: fix and verify each file unit (${phase})`, steps }).workflow;
+  return defineWorkflow({ id, name: `Night Janitor: fix and verify each file unit (${phase})`, steps, edges }).workflow;
 }
 
 const ckptFile = (config: Config, phase: Phase): string =>
@@ -180,7 +203,11 @@ const stopLogged = new WeakSet<RunLog>();
  * After the window closes the graph still runs to its end, but every step of a unit that was not
  * started is skipped; a unit that already started is finished, including its verify step.
  */
-function unitsRunner(deps: UnitsDeps, phase: Phase, units: number): Runner {
+function unitsRunner(deps: UnitsDeps, phase: Phase, plan: Plan | undefined): Runner {
+  const units = plan?.units.length ?? 0;
+  const slugs = new Map((plan?.units ?? []).map((u) => [u.file, u.slug]));
+  /** Units whose verify step sent them back to fix in this process; fixerstate.ts holds the same fact across a restart. */
+  const inFollowUp = new Set<string>();
   const deadline = windowDeadline(deps);
   const closed = (): boolean => nowOf(deps).getTime() >= deadline.getTime();
   const fixedHere = new Set<string>();
@@ -198,8 +225,10 @@ function unitsRunner(deps: UnitsDeps, phase: Phase, units: number): Runner {
   };
   const skipReason = (): 'window_closed' | 'stopped' | undefined => (stopped ? 'stopped' : closed() ? 'window_closed' : undefined);
   const fix = async (file: string): Promise<StepOutput> => {
+    // A follow-up round finishes a unit that already started, so the window and a stop do not skip it (as verify).
+    const followUp = inFollowUp.has(file) || loadFixerState(deps.config.stateDir, nightKey(nowOf(deps))).units[file]?.followUp !== undefined;
     const why = skipReason();
-    if (why !== undefined) return skip('fix', file, why);
+    if (why !== undefined && !followUp) return skip('fix', file, why);
     const out = await deps.fixUnit(file);
     if (out['stoppedBy'] !== undefined && out['stoppedBy'] !== null) {
       stopped = true;
@@ -209,16 +238,25 @@ function unitsRunner(deps: UnitsDeps, phase: Phase, units: number): Runner {
     }
     return out;
   };
-  const verify = async (file: string): Promise<StepOutput> => {
+  const verify = async (file: string): Promise<JsonObject> => {
     const why = skipReason();
     if (why !== undefined && !fixedHere.has(file) && !loadFixerState(deps.config.stateDir, nightKey(nowOf(deps))).startedUnits.includes(file)) {
       return skip('verify', file, why);
     }
-    return deps.verifyUnit(file);
+    const out = await deps.verifyUnit(file);
+    if (out['followUp'] !== true) return out;
+    // SonarQube found new fixable issues: route back to this unit's fix step (a bounded loop edge of the graph).
+    const round = typeof out['round'] === 'number' ? out['round'] : 0;
+    const slug = slugs.get(file);
+    if (slug === undefined || round < 1 || round > MAX_FOLLOW_UP_ROUNDS) {
+      return { status: 'needs-you', reason: `follow-up round ${round} cannot be routed`, pr: out['pr'] ?? null };
+    }
+    inFollowUp.add(file);
+    return { omegaCommand: { goto: `fix_${slug}`, update: { followUp: true, round, issues: String(out['issues'] ?? '') } } };
   };
   const tools = new ToolRegistry();
   tools.register(unitTool('fix_unit', 'Fix one file unit: Tirion fixes, mvn verifies, commits locally', fix));
-  tools.register(unitTool('verify_unit', 'Push the unit branch, open a draft PR, wait for SonarQube', verify));
+  tools.register(unitTool('verify_unit', 'Push the unit branch, open a draft PR, wait for SonarQube; may route back to the fix step', verify, true));
   const runtime = new OmegaRuntime({ tools, providers: new ProviderRegistry() });
   return new AgentWorkflowRunner({ runtime, agents: [], maxSupersteps: maxSuperstepsFor(units), journal: phaseJournal(deps.config, phase), onEvent: eventHandler(deps, true, phase) });
 }
@@ -257,7 +295,7 @@ function emptyRun(): RunStatus {
 }
 
 /** Run (or resume) the units workflow of a phase from its plan file. Returns Omega's run status. */
-export async function runUnits(deps: UnitsDeps, phase: Phase = 'main', runner: Runner = unitsRunner(deps, phase, loadPlan(deps.config.stateDir, phase)?.units.length ?? 0)): Promise<string> {
+export async function runUnits(deps: UnitsDeps, phase: Phase = 'main', runner: Runner = unitsRunner(deps, phase, loadPlan(deps.config.stateDir, phase))): Promise<string> {
   const plan = loadPlan(deps.config.stateDir, phase);
   const path = ckptFile(deps.config, phase);
   if (plan === undefined || plan.units.length === 0) {

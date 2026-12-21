@@ -1,7 +1,7 @@
 import { assertForkOnly, buildTiers, reserveTiers } from '../config.js';
 import type { Config, RuleTier } from '../config.js';
 import { loadFixerState, nightKey, saveFixerState } from '../lib/fixerstate.js';
-import type { FixerState, UnitState, UnitStatus } from '../lib/fixerstate.js';
+import type { FixerState, FollowUpState, UnitState, UnitStatus } from '../lib/fixerstate.js';
 import { fileOfKey, isReserveKey, unitBranch, unitKey } from '../lib/git.js';
 import type { GitOps, PushOps } from '../lib/git.js';
 import type { GhOps, PrRef } from '../lib/github.js';
@@ -32,6 +32,12 @@ export interface VerifierDeps {
    * Absent = no follow-up: new issues leave the unit as needs-you.
    */
   readonly followUp?: (file: string, issues: readonly SonarIssue[]) => Promise<{ readonly fixed: number; readonly refused: number }>;
+  /**
+   * Graph routing: instead of fixing here, `verifyUnitStep` queues the issues (`queueFollowUp`), records the round in
+   * fixer.json and returns a follow-up request; the workflow routes back to the unit's fix step and calls it again.
+   */
+  readonly followUpRouting?: boolean;
+  readonly queueFollowUp?: (file: string, issues: readonly SonarIssue[]) => void;
 }
 
 export interface VerifyOutcome {
@@ -39,6 +45,16 @@ export interface VerifyOutcome {
   readonly reason?: string;
   readonly pr?: number;
 }
+
+/** Returned (graph routing only) when SonarQube found new fixable issues and the workflow must run the unit's fix step again. */
+export interface FollowUpRequest {
+  readonly status: 'follow-up';
+  readonly round: number;
+  readonly issues: readonly string[];
+  readonly pr: number;
+}
+
+export type VerifyStepOutcome = VerifyOutcome | FollowUpRequest;
 
 export type Freshness =
   | { readonly kind: 'ready'; readonly evidence: 'commit-sha' | 'analysis-date' }
@@ -181,15 +197,17 @@ async function judge(
   pr: PrRef,
   firstSha: string,
   firstPushedAtMs: number,
-): Promise<VerifyOutcome> {
+  resume?: { readonly rounds: number; readonly fixed: number },
+): Promise<VerifyStepOutcome> {
   let unit = firstUnit;
   let sha = firstSha;
   let pushedAtMs = firstPushedAtMs;
-  let rounds = 0;
-  let fixed = 0;
+  let rounds = resume?.rounds ?? 0;
+  let fixed = resume?.fixed ?? 0;
   const branch = unitBranch(file);
+  const followUpOn = deps.followUp !== undefined || deps.followUpRouting === true;
   const followUpResult = (outcome: string, remaining: readonly SonarIssue[]): void => {
-    if (deps.followUp !== undefined && (rounds > 0 || remaining.length > 0)) {
+    if (followUpOn && (rounds > 0 || remaining.length > 0)) {
       log(deps, 'follow_up_result', { file, pr: pr.number, outcome, rounds, fixed, remaining: remaining.map(describeIssue) });
     }
   };
@@ -212,11 +230,11 @@ async function judge(
     }
     const base = `quality gate ${gate}, ${issues.length} new issue(s)`;
     let stop: string | undefined;
-    if (deps.followUp === undefined || issues.length === 0) stop = 'none';
+    if (!followUpOn || issues.length === 0) stop = 'none';
     else if (issues.some((i) => !isFollowUpEligible(i, file, deps.config))) stop = 'not-in-tier';
     else if (rounds >= MAX_FOLLOW_UP_ROUNDS) stop = 'round-limit';
     if (stop !== undefined) {
-      const listing = deps.followUp === undefined || issues.length === 0 ? '' : `; remaining: ${issues.map(describeIssue).join(', ')}`;
+      const listing = !followUpOn || issues.length === 0 ? '' : `; remaining: ${issues.map(describeIssue).join(', ')}`;
       const note = stop === 'not-in-tier' ? ' (not fixable by the Janitor)' : stop === 'round-limit' ? ` (after ${rounds} follow-up round(s))` : rounds > 0 ? ` (after ${rounds} follow-up round(s))` : '';
       const reason = `${base}${note}${listing}`;
       followUpResult(stop, issues);
@@ -226,6 +244,13 @@ async function judge(
     rounds++;
     if (rounds === 1) log(deps, 'follow_up_start', { file, pr: pr.number, issues: issues.map(describeIssue) });
     log(deps, 'follow_up_round', { file, pr: pr.number, round: rounds, issues: issues.map(describeIssue) });
+    if (deps.followUpRouting === true) {
+      // The decision goes back to the graph: queue the issues, remember the round, and let the workflow run the fix step.
+      (deps.queueFollowUp ?? (() => undefined))(file, issues);
+      unit.followUp = { round: rounds, fixed, base, issues: issues.map(describeIssue), doneBefore: countDone(deps, file) };
+      saveFixerState(deps.config.stateDir, state);
+      return { status: 'follow-up', round: rounds, issues: unit.followUp.issues, pr: pr.number };
+    }
     const result = await (deps.followUp as NonNullable<VerifierDeps['followUp']>)(file, issues);
     unit = reloadState(deps, state, file);
     fixed += result.fixed;
@@ -244,7 +269,41 @@ async function judge(
   }
 }
 
-async function runVerification(deps: VerifierDeps, state: FixerState, file: string, done: readonly QueueEntry[]): Promise<VerifyOutcome> {
+const countDone = (deps: VerifierDeps, file: string): number =>
+  loadQueue(deps.config.stateDir).filter((e) => unitKey(e.file, e.rule) === file && e.status === 'done').length;
+
+/**
+ * Back from the unit's follow-up fix step (graph routing). Decides from the state the verify step left in fixer.json:
+ * fix step not finished (this step ran twice) -> judge the same round again; nothing fixed -> needs-you; otherwise push
+ * the new commits and wait for an analysis of exactly that commit, as the inline loop does.
+ */
+async function continueFollowUp(deps: VerifierDeps, state: FixerState, unit: UnitState, file: string, fu: FollowUpState): Promise<VerifyStepOutcome> {
+  const branch = unitBranch(file);
+  const found = await deps.gh.findOpenPr(branch);
+  const pr: PrRef | undefined = found ?? (unit.prNumber === undefined ? undefined : { number: unit.prNumber, url: '' });
+  if (pr === undefined) throw new Error('follow-up: no pull request found for this unit');
+  if (fu.fixRan !== true) {
+    const sha = unit.pushedSha ?? (await deps.push.branchSha(branch));
+    const at = unit.pushedAt === undefined ? deps.now() : Date.parse(unit.pushedAt);
+    return judge(deps, state, unit, file, pr, sha, at, { rounds: fu.round - 1, fixed: fu.fixed });
+  }
+  const fixedNow = Math.max(0, countDone(deps, file) - fu.doneBefore);
+  const fixed = fu.fixed + fixedNow;
+  if (fixedNow === 0) {
+    const reason = `${fu.base} (follow-up fixed nothing); remaining: ${fu.issues.join(', ')}`;
+    log(deps, 'follow_up_result', { file, pr: pr.number, outcome: 'no-fix', rounds: fu.round, fixed, remaining: fu.issues });
+    await postVerdict(deps, state, unit, pr.number, `Left as draft: ${reason}.`);
+    return { status: 'needs-you', reason, pr: pr.number };
+  }
+  await assertSafeToPush(deps, branch);
+  const pushed = await pushBranch(deps, unit, branch);
+  unit.pushedSha = pushed.sha;
+  unit.pushedAt = new Date(pushed.pushedAtMs).toISOString();
+  saveFixerState(deps.config.stateDir, state);
+  return judge(deps, state, unit, file, pr, pushed.sha, pushed.pushedAtMs, { rounds: fu.round, fixed });
+}
+
+async function runVerification(deps: VerifierDeps, state: FixerState, file: string, done: readonly QueueEntry[]): Promise<VerifyStepOutcome> {
   const branch = unitBranch(file);
   const unit = (state.units[file] ??= { branch });
   await assertSafeToPush(deps, branch);
@@ -271,28 +330,42 @@ async function hasNewCommits(deps: VerifierDeps, file: string, unit: UnitState):
   }
 }
 
-/** Verify one unit. Idempotent: a verified unit is skipped; push and PR are reused when already present. */
+/** Verify one unit with the follow-up loop inline (`deps.followUp`). Never returns a follow-up request. */
 export async function verifyUnit(deps: VerifierDeps, file: string): Promise<VerifyOutcome> {
+  const outcome = await verifyUnitStep(deps, file);
+  if (outcome.status === 'follow-up') throw new Error('verifyUnit: follow-up requested without graph routing');
+  return outcome;
+}
+
+/**
+ * Verify one unit. Idempotent: a verified unit is skipped; push and PR are reused when already present. With
+ * `followUpRouting` it may return a follow-up request instead of a verdict; the workflow then runs the unit's fix step
+ * and calls this again, which picks up the round from fixer.json.
+ */
+export async function verifyUnitStep(deps: VerifierDeps, file: string): Promise<VerifyStepOutcome> {
   const { config } = deps;
   const state = loadFixerState(config.stateDir, nightKey(new Date(deps.now())));
   const unit = (state.units[file] ??= { branch: unitBranch(file) });
-  if (unit.status === 'verified') {
+  const fu = deps.followUpRouting === true ? unit.followUp : undefined;
+  if (fu === undefined && unit.status === 'verified') {
     if (!(await hasNewCommits(deps, file, unit))) return { status: 'verified', ...(unit.prNumber === undefined ? {} : { pr: unit.prNumber }) };
     log(deps, 'verified_unit_new_commits', { file, pushedSha: unit.pushedSha ?? null });
   }
   const done = loadQueue(config.stateDir).filter((e) => unitKey(e.file, e.rule) === file && e.status === 'done');
-  let outcome: VerifyOutcome;
-  if (done.length === 0) {
+  let outcome: VerifyStepOutcome;
+  if (fu === undefined && done.length === 0) {
     outcome = { status: 'no-commits', reason: 'no done commits in this unit' };
   } else {
     try {
-      outcome = await runVerification(deps, state, file, done);
+      outcome = fu === undefined ? await runVerification(deps, state, file, done) : await continueFollowUp(deps, state, unit, file, fu);
     } catch (err) {
       outcome = { status: 'needs-you', reason: err instanceof Error ? err.message : String(err) };
     }
   }
+  if (outcome.status === 'follow-up') return outcome; // judge saved the round; the unit is not settled yet
   // A follow-up reloads the state object's contents, so take the unit from it again.
   const current = (state.units[file] ??= { branch: unitBranch(file) });
+  delete current.followUp;
   current.status = outcome.status;
   if (outcome.reason !== undefined) current.reason = outcome.reason;
   else delete current.reason;

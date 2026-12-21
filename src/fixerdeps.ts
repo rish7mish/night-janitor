@@ -5,9 +5,9 @@ import { runFixer } from './agents/fixer.js';
 import type { FixerDeps } from './agents/fixer.js';
 import { runScout } from './agents/scout.js';
 import { buildQueue, loadQueue, mergeQueue, saveQueue } from './agents/scout.js';
-import { verifyUnit } from './agents/verifier.js';
+import { verifyUnitStep } from './agents/verifier.js';
 import type { SonarPrApi, VerifierDeps } from './agents/verifier.js';
-import { loadFixerState, nightKey } from './lib/fixerstate.js';
+import { loadFixerState, nightKey, saveFixerState } from './lib/fixerstate.js';
 import { createGit, createPushOps, fileOfKey } from './lib/git.js';
 import { createGh, createGhIssues } from './lib/github.js';
 import { REPORT_LOG_LABEL } from './lib/reportio.js';
@@ -24,7 +24,7 @@ import { createTirionRunner } from './lib/tirion.js';
 import { countSurefireTests } from './lib/surefire.js';
 import { PHASE_PREFIX, planUnits, savePlan } from './plan.js';
 import type { Phase } from './plan.js';
-import type { NightDeps } from './workflow.js';
+import type { NightDeps, StepOutput } from './workflow.js';
 
 /** The parent env minus tokens, with PATH rebuilt from the given resolved programs only. */
 function toolEnvFor(binaries: readonly string[], java = false): Record<string, string> {
@@ -169,12 +169,10 @@ export function createNightDeps(config: Config, runLog: RunLog, label: string = 
   const fixer = createFixerDeps(config, runLog);
   const verifier: VerifierDeps = {
     ...createVerifierDeps(config, runLog, sonar),
-    // Sonar feedback: queue the PR's new issues as pending entries and let the Fixer work them on the unit's branch.
-    async followUp(file, issues) {
-      queueFollowUpIssues(config.stateDir, file, issues);
-      const s = await runFixer(fixer, { file });
-      return { fixed: s.done, refused: s.refused };
-    },
+    // Sonar feedback is routed through the workflow graph: the verify step queues the PR's new issues as pending
+    // entries and goes back to the unit's fix step, which works them on the unit's branch.
+    followUpRouting: true,
+    queueFollowUp: (file, issues) => queueFollowUpIssues(config.stateDir, file, issues),
   };
   return {
     config,
@@ -201,10 +199,21 @@ export function createNightDeps(config: Config, runLog: RunLog, label: string = 
     },
     async fixUnit(file) {
       const s = await runFixer(fixer, { file });
+      // In a follow-up round, tell the verify step this round's fix has finished (it counts the fixes from the queue).
+      const state = loadFixerState(config.stateDir, nightKey(new Date()));
+      const fu = state.units[file]?.followUp;
+      if (fu !== undefined) {
+        fu.fixRan = true;
+        saveFixerState(config.stateDir, state);
+      }
       return { done: s.done, alreadyResolved: s.alreadyResolved, refused: s.refused, stoppedBy: s.stoppedBy ?? null };
     },
     async verifyUnit(file) {
-      const o = await verifyUnit(verifier, file);
+      const o = await verifyUnitStep(verifier, file);
+      if (o.status === 'follow-up') {
+        const request: StepOutput = { status: 'follow-up', followUp: true, round: o.round, issues: o.issues.join(', '), pr: o.pr };
+        return request;
+      }
       cleanTarget(config.worktreesDir, file); // the verdict is saved: free the build output
       return { status: o.status, reason: o.reason ?? null, pr: o.pr ?? null };
     },

@@ -2,12 +2,12 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { analysisFreshness, buildPrBody, prTitle, verifyUnit, VERIFIED_COMMENT } from '../src/agents/verifier.js';
+import { analysisFreshness, buildPrBody, prTitle, verifyUnit, verifyUnitStep, VERIFIED_COMMENT } from '../src/agents/verifier.js';
 import type { SonarPrApi, VerifierDeps } from '../src/agents/verifier.js';
 import { loadQueue, saveQueue } from '../src/agents/scout.js';
 import type { QueueEntry } from '../src/agents/scout.js';
 import { loadConfig } from '../src/config.js';
-import { loadFixerState, nightKey } from '../src/lib/fixerstate.js';
+import { loadFixerState, nightKey, saveFixerState } from '../src/lib/fixerstate.js';
 import type { GitOps, PushOps } from '../src/lib/git.js';
 import { createGh } from '../src/lib/github.js';
 import type { Exec } from '../src/lib/proc.js';
@@ -264,6 +264,68 @@ describe('verifier: follow-up on SonarQube feedback', () => {
     });
     await verifyUnit(s.deps, FILE);
     expect(loadFixerState(s.config.stateDir, nightKey(new Date(T0))).units[FILE]).toMatchObject({ status: 'verified', prNumber: 7, pushedSha: SHA2 });
+  });
+});
+
+describe('verifier: follow-up routed through the graph', () => {
+  const SHA2 = 'c'.repeat(40);
+  const project = loadConfig({}).sonarProject;
+  const issue = (line: number): SonarIssue => ({ key: `java:S125-${line}`, rule: 'java:S125', component: `${project}:${FILE}`, line, message: 'm' });
+  const queued: string[] = [];
+  const routing = (s: ReturnType<typeof setup>): VerifierDeps => ({ ...s.deps, followUpRouting: true, queueFollowUp: (_f, issues) => void queued.push(...issues.map((i) => i.key)) });
+  /** What the fix step does in a round: one more done entry for the unit, and the follow-up state marked as fixed. */
+  const fixRound = (s: ReturnType<typeof setup>, fixes: number): void => {
+    const q = loadQueue(s.config.stateDir);
+    for (let i = 0; i < fixes; i++) q.push({ ...done(`f${q.length}`, 500 + i) });
+    saveQueue(s.config.stateDir, q);
+    const state = loadFixerState(s.config.stateDir, nightKey(new Date(T0)));
+    (state.units[FILE]?.followUp as { fixRan?: boolean }).fixRan = true;
+    saveFixerState(s.config.stateDir, state);
+  };
+
+  it('returns a follow-up request, then verifies after the fix step ran', async () => {
+    const s = setup({ issueSeq: [[issue(299)], []], shas: [SHA, SHA2], lists: [[analysed(SHA)], [analysed(SHA2)]] });
+    const deps = routing(s);
+    const first = await verifyUnitStep(deps, FILE);
+    expect(first).toEqual({ status: 'follow-up', round: 1, issues: ['S125@299'], pr: 7 });
+    expect(queued).toContain('java:S125-299');
+    const mid = loadFixerState(s.config.stateDir, nightKey(new Date(T0))).units[FILE];
+    expect(mid?.followUp).toMatchObject({ round: 1, fixed: 0 });
+    expect(mid?.status).toBeUndefined(); // not settled yet
+    fixRound(s, 1);
+    expect(await verifyUnitStep(deps, FILE)).toEqual({ status: 'verified', pr: 7 });
+    expect(s.calls.filter((c) => c.startsWith('push:'))).toHaveLength(2);
+    expect(s.events().find((e) => e.event === 'follow_up_result')?.detail).toMatchObject({ outcome: 'clean', rounds: 1, fixed: 1 });
+    expect(loadFixerState(s.config.stateDir, nightKey(new Date(T0))).units[FILE]?.followUp).toBeUndefined();
+  });
+
+  it('needs-you after round 2 when issues are left, and when a round fixed nothing', async () => {
+    const s = setup({ issueSeq: [[issue(299)]], shas: [SHA, SHA2, 'd'.repeat(40)], lists: [[analysed(SHA)], [analysed(SHA2)], [analysed('d'.repeat(40))]] });
+    const deps = routing(s);
+    expect((await verifyUnitStep(deps, FILE)).status).toBe('follow-up');
+    fixRound(s, 1);
+    expect(await verifyUnitStep(deps, FILE)).toMatchObject({ status: 'follow-up', round: 2 });
+    fixRound(s, 1);
+    const last = await verifyUnitStep(deps, FILE);
+    expect(last.status).toBe('needs-you');
+    expect((last as { reason: string }).reason).toContain('after 2 follow-up round(s)');
+
+    const t = setup({ issueSeq: [[issue(299)]] });
+    const nofix = routing(t);
+    await verifyUnitStep(nofix, FILE);
+    fixRound(t, 0);
+    const out = await verifyUnitStep(nofix, FILE);
+    expect(out.status).toBe('needs-you');
+    expect((out as { reason: string }).reason).toContain('fixed nothing');
+    expect(t.calls.filter((c) => c.startsWith('push:'))).toHaveLength(1);
+  });
+
+  it('a verify step that runs again before the fix judges the same round, not the next one', async () => {
+    const s = setup({ issueSeq: [[issue(299)]], shas: [SHA, SHA2], lists: [[analysed(SHA)]] });
+    const deps = routing(s);
+    await verifyUnitStep(deps, FILE);
+    const again = await verifyUnitStep(deps, FILE); // fix never ran in between
+    expect(again).toMatchObject({ status: 'follow-up', round: 1 });
   });
 });
 

@@ -14,6 +14,24 @@ export interface UnitState {
   prNumber?: number;
   /** Body of the last PR comment we posted; a comment is only posted when the verdict text changes. */
   lastVerdict?: string;
+  /** A SonarQube follow-up routed through the workflow graph is in progress (cleared when the unit settles). */
+  followUp?: FollowUpState;
+}
+
+/** Where a graph-routed follow-up stands; the verify step writes it, the fix step marks `fixRan`. */
+export interface FollowUpState {
+  /** Follow-up rounds started so far (this round included). */
+  round: number;
+  /** Fixes made by the rounds before this one. */
+  fixed: number;
+  /** Gate and issue count that triggered this round, for the verdict text. */
+  base: string;
+  /** The issues this round fixes, as logged. */
+  issues: string[];
+  /** Done queue entries of the unit when the round started; the round's fixes are the entries done beyond it. */
+  doneBefore: number;
+  /** Set by the fix step once this round's fix has finished. */
+  fixRan?: boolean;
 }
 
 export type UnitStatus = 'verified' | 'needs-you' | 'no-commits';

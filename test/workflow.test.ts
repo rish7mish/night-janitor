@@ -10,8 +10,9 @@ import type { Phase } from '../src/plan.js';
 import { unitBranch } from '../src/lib/git.js';
 import type { QueueEntry } from '../src/agents/scout.js';
 import { buildUnitsWorkflow, maxSuperstepsFor, runNight, runUnits } from '../src/workflow.js';
-import type { NightDeps, UnitsDeps } from '../src/workflow.js';
+import type { NightDeps, StepOutput, UnitsDeps } from '../src/workflow.js';
 
+const slugOf = (file: string): string => planUnits([entry('x', file, 'pending')], {}).units[0]?.slug ?? '';
 const A = 'src/main/java/A.java';
 const B = 'src/main/java/B.java';
 const T = 'src/test/java/TestT.java';
@@ -150,6 +151,87 @@ describe('units workflow on real Omega', () => {
   });
 });
 
+describe('SonarQube follow-up routed by the graph', () => {
+  const again = (round: number): StepOutput => ({ status: 'follow-up', followUp: true, round, issues: 'S125@299' });
+  const verified: StepOutput = { status: 'verified' };
+
+  /** verify of A answers from `script` in order; every other call is verified. A fix can be made to throw once. */
+  function looping(script: StepOutput[], failFixCall?: number) {
+    const s = setup();
+    const queue = [...script];
+    let fixCalls = 0;
+    const deps: UnitsDeps = {
+      ...s.deps,
+      async fixUnit(file) {
+        s.calls.push(`fix:${file}`);
+        if (file === A && ++fixCalls === failFixCall) throw new Error('simulated crash in the follow-up fix');
+        return { done: 1 };
+      },
+      async verifyUnit(file) {
+        s.calls.push(`verify:${file}`);
+        return file === A ? (queue.shift() ?? verified) : verified;
+      },
+    };
+    const journalSteps = (node: string) => {
+      const path = join(s.config.stateDir, 'tool-journal.jsonl');
+      if (!existsSync(path)) return [];
+      const lines = readFileSync(path, 'utf8').split('\n').filter((l) => l.trim() !== '');
+      const recs = lines.map((l) => JSON.parse(l) as { stepId: string; status: string; metadata?: { workflowNodeId?: string } });
+      // The file is append-only: keep each step's latest record.
+      const latest = new Map(recs.filter((r) => r.metadata?.workflowNodeId === node).map((r) => [r.stepId, r] as const));
+      return [...latest.values()];
+    };
+    return { s, deps, journalSteps };
+  }
+
+  it('one round: verify goes back to fix once, then the next unit follows', async () => {
+    const l = looping([again(1)]);
+    expect(await runUnits(l.deps)).toBe('succeeded');
+    expect(l.s.calls).toEqual([`fix:${A}`, `verify:${A}`, `fix:${A}`, `verify:${A}`, `fix:${B}`, `verify:${B}`]);
+    expect(l.s.events().filter((e) => e.event === 'omega_step_started' && e.detail['node'] === `fix_${slugOf(A)}`)).toHaveLength(2);
+  });
+
+  it('the second fix execution is journaled under its own key and never replays the first', async () => {
+    const l = looping([again(1)]);
+    const seen: string[][] = [];
+    const first = l.deps.fixUnit;
+    // Journal records of fix_A (their statuses) as each execution of it starts.
+    l.deps.fixUnit = async (file) => {
+      if (file === A) seen.push(l.journalSteps(`fix_${slugOf(A)}`).map((r) => r.status));
+      return first(file);
+    };
+    await runUnits(l.deps);
+    expect(l.s.calls.filter((c) => c === `fix:${A}`)).toHaveLength(2); // a replay would have skipped the second call
+    // First execution: only its own `started` record. Second: the first's `succeeded` plus a new `started` under another key.
+    expect(seen).toEqual([['started'], ['succeeded', 'started']]);
+  });
+
+  it('two rounds, then the unit ends as needs-you and the graph moves on', async () => {
+    const l = looping([again(1), again(2), { status: 'needs-you', reason: 'round limit' }]);
+    expect(await runUnits(l.deps)).toBe('succeeded');
+    expect(l.s.calls.filter((c) => c === `fix:${A}`)).toHaveLength(3);
+    expect(l.s.calls.filter((c) => c === `verify:${A}`)).toHaveLength(3);
+    expect(l.s.calls.slice(-2)).toEqual([`fix:${B}`, `verify:${B}`]);
+  });
+
+  it('a round past the limit is not routed (it cannot end the graph early)', async () => {
+    const l = looping([again(3)]);
+    expect(await runUnits(l.deps)).toBe('succeeded');
+    expect(l.s.calls).toEqual([`fix:${A}`, `verify:${A}`, `fix:${B}`, `verify:${B}`]);
+  });
+
+  it('a crash during the follow-up fix resumes in that round, without redoing the first fix', async () => {
+    const l = looping([again(1)], 2);
+    expect(await runUnits(l.deps)).not.toBe('succeeded');
+    expect(existsSync(l.s.ckpt)).toBe(true);
+    l.s.calls.length = 0;
+    expect(await runUnits(l.deps)).toBe('succeeded');
+    expect(l.s.calls).toEqual([`fix:${A}`, `verify:${A}`, `fix:${B}`, `verify:${B}`]);
+    expect(String(l.s.events().find((e) => e.event === 'omega_resume')?.detail['message'])).toMatch(/^RESUME from superstep=\d+$/);
+    expect(l.s.events().map((e) => e.event)).not.toContain('omega_resume_refused');
+  });
+});
+
 describe('stop leaves untouched units alone', () => {
   const stoppedFix = (s: ReturnType<typeof setup>, startA: boolean): UnitsDeps => ({
     ...s.deps,
@@ -241,9 +323,9 @@ describe('patient scout and --phases', () => {
 });
 
 describe('superstep limit', () => {
-  it('sizes the limit from the graph: 2 per unit plus a margin', () => {
+  it('sizes the limit from the graph: 2 per unit, 2 more per follow-up round (max 2), plus a margin', () => {
     expect(maxSuperstepsFor(0)).toBeGreaterThanOrEqual(20);
-    expect(maxSuperstepsFor(120)).toBe(260);
+    expect(maxSuperstepsFor(120)).toBe(2 * 120 + 2 * 2 * 120 + 20);
   });
 
   it('runs a 120-unit plan to the end (Omega\'s default limit of 64 would fail it)', async () => {
