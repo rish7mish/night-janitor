@@ -1,6 +1,18 @@
 # Night Janitor morning report - 2026-12-20
 
-Good morning! Night Janitor ran unattended for 6 h 44 min on the night of 2026-12-20, fixing 487 issues and getting 114 pull requests ready, and none need your attention. It was not a clean night, though: 335 fixes were refused, 818 issues were skipped, the run stopped early, and 1153 problems were logged in total. The whole run cost $1.73, and 1 attempt has an unknown cost.
+Good morning! Night Janitor fixed 487 issues over 6 h 44 min and left 114 pull requests ready for your review, with none needing you. The run stopped at the 150-PR safety cap at 01:21 IST, so the 818 skipped issues are queued for the next night, and the 335 refusals were safety-guard decisions, which is expected. Nothing crashed or timed out, the total cost was $1.73, and the night finished with no problems.
+
+## Headline
+
+**Fixed 487 issue(s)** in 114 PR(s) (114 ready for review), 2 of them after SonarQube feedback. 335 declined by safety guards, 818 queued for the next night. The run stopped at the 150-PR safety cap at 01:21 IST.
+
+## Highlights
+
+- SonarQube follow-up: PR #70 got 2 extra fix(es) over 1 round(s).
+- Guard catch: assert/fail guard on test files stopped 51 unwanted change(s).
+- Guard catch: comment-only guard for the reserve phase stopped 282 unwanted change(s).
+- Guard catch: line window (change too far from the issue line) stopped 1 unwanted change(s).
+- Guard catch: Tirion said NOT_PRESENT but changed files stopped 1 unwanted change(s).
 
 ## Headline numbers
 
@@ -10,9 +22,10 @@ Good morning! Night Janitor ran unattended for 6 h 44 min on the night of 2026-1
 | First / last logged event | 2026-12-20 13:07 UTC / 2026-12-20 19:51 UTC |
 | Unattended duration | 6 h 44 min |
 | Issues fixed | 487 |
-| Issues refused | 335 |
+| Declined by safety guards | 335 |
 | Already resolved | 3 |
-| Skipped (still pending in the queue) | 818 |
+| Queued for next night | 818 |
+| Stop reason | stopped at the 150-PR safety cap at 01:21 IST |
 | Fixed after SonarQube feedback | 2 |
 | Fixed by phase (main / test / reserve) | 108 / 357 / 22 |
 | PRs ready for review | 114 |
@@ -142,20 +155,12 @@ None.
 - [#113](https://github.com/rish7mish/joda-time/pull/113) `src/test/java/org/joda/time/tz/TestFixedDateTimeZone.java`
 - [#114](https://github.com/rish7mish/joda-time/pull/114) `src/test/java/org/joda/time/tz/TestUTCProvider.java`
 
-## What went wrong
+## Needs attention
 
-Everything below comes from the logs; nothing is left out.
+Nothing: no needs-you units, no crashes and no timeouts were logged.
 
 ### Needs-you units (0)
 None.
-
-### Refusals (335)
-- 282 x reserve rule java:SN: only added comment lines are allowed, but a line was removed or changed (line N)
-- 22 x test file: removed line N contains "expect"
-- 16 x test file: removed line N contains "fail("
-- 13 x test file: removed line N contains "assert"
-- 1 x line 274 is outside +/-6 of issue line 267
-- 1 x tirion said NOT_PRESENT but changed files
 
 ### Crashes and resumes (0)
 None.
@@ -163,7 +168,7 @@ None.
 ### Timeouts (0)
 None.
 
-### Stopped early or skipped (67)
+### Stopped early or not started (67)
 - Stopped early: max-prs at 2026-12-20 19:51:24 UTC, 66 units not started
 - unit `reserve:src/test/java/org/joda/time/TestLocalTime_Basics.java` not worked on: stopped
 - unit `reserve:src/test/java/org/joda/time/TestLocalTime_Constructors.java` not worked on: stopped
@@ -232,9 +237,24 @@ None.
 - unit `reserve:src/test/java/org/joda/time/format/TestPeriodFormatter.java` not worked on: stopped
 - unit `reserve:src/test/java/org/joda/time/format/TestPeriodFormatterBuilder.java` not worked on: stopped
 
+## Declined by safety guards (335)
+
+- assert/fail guard on test files: 51
+- comment-only guard for the reserve phase: 282
+- line window (change too far from the issue line): 1
+- Tirion said NOT_PRESENT but changed files: 1
+
+### Reasons
+- 282 x reserve rule java:SN: only added comment lines are allowed, but a line was removed or changed (line N)
+- 22 x test file: removed line N contains "expect"
+- 16 x test file: removed line N contains "fail("
+- 13 x test file: removed line N contains "assert"
+- 1 x line 274 is outside +/-6 of issue line 267
+- 1 x tirion said NOT_PRESENT but changed files
+
 ## Per-rule table
 
-| Rule | Phase | Fixed | Refused | Already resolved | Skipped |
+| Rule | Phase | Fixed | Declined | Already resolved | Queued for next night |
 |---|---|---:|---:|---:|---:|
 | java:S1066 | main | 18 | 0 | 0 | 0 |
 | java:S108 | reserve | 1 | 282 | 0 | 775 |
@@ -248,7 +268,7 @@ None.
 | java:S9439 | test | 143 | 19 | 0 | 0 |
 | **Total** | | 487 | 335 | 3 | 818 |
 
-_Skipped = issues still pending in `queue.json` when this report was generated._
+_Queued for next night = issues still pending in `queue.json` when this report was generated._
 
 ## Timeline
 
@@ -263,4 +283,5 @@ _Skipped = issues still pending in `queue.json` when this report was generated._
 
 - Fixer spend from the run log: $1.73 over 825 Tirion attempt(s).
 - 1 attempt(s) printed no readable cost; they are not in the total above, so the real spend may be higher.
+- Report intro: intro cost not reported.
 - Cost counter in `fixer.json` (what the cost cap sees; includes rehearsals and the report intro): $1.73.

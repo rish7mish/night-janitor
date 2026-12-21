@@ -1,0 +1,4 @@
+{"ts":"2026-12-21T02:31:14.824Z","runId":"17e31e3d-c030-45fe-87b6-b8ff0af99898","pid":30504,"step":"reporter","agent":"reporter","event":"cost_unparsed","detail":"no $ amount on the final line; counted as 0"}
+{"ts":"2026-12-21T02:31:14.825Z","runId":"17e31e3d-c030-45fe-87b6-b8ff0af99898","pid":30504,"step":"reporter","agent":"reporter","event":"tirion","detail":{"access":"manual","model":"claude-haiku-5-5","durationMs":7960,"exitCode":0,"timedOut":false,"costUsd":0}}
+{"ts":"2026-12-21T02:31:14.826Z","runId":"17e31e3d-c030-45fe-87b6-b8ff0af99898","pid":30504,"step":"reporter","agent":"reporter","event":"report_written","detail":{"night":"2026-12-20","path":"runs\\2026-12-20-morning-report.md","introSource":"tirion"}}
+{"ts":"2026-12-21T02:31:16.896Z","runId":"17e31e3d-c030-45fe-87b6-b8ff0af99898","pid":30504,"step":"reporter","agent":"reporter","event":"issue_created","detail":{"number":125,"url":"https://github.com/rish7mish/joda-time/issues/125"}}
